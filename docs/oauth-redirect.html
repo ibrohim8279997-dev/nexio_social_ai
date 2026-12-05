@@ -9,25 +9,47 @@
   body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 16px; box-sizing: border-box;
          background: #071426; color: #fff; font: 16px/1.5 system-ui, sans-serif; text-align: center; }
   a { color: #29B6FF; }
+  #fallback { display: none; max-width: 520px; margin-top: 24px; font-size: 14px; }
+  textarea { width: 100%; box-sizing: border-box; height: 96px; margin: 8px 0; padding: 8px; border-radius: 8px;
+             border: 1px solid #29B6FF; background: #0c2038; color: #fff; font: 12px/1.4 ui-monospace, monospace; }
+  button { padding: 10px 18px; border: 0; border-radius: 8px; background: #29B6FF; color: #071426; font: 600 15px system-ui, sans-serif; }
 </style>
 </head>
 <body>
 <main>
   <p id="message">Returning to Nexio Social AI…</p>
   <p><a id="open" href="#">Open the app</a></p>
+  <div id="fallback">
+    <p>If the app did not open, copy this address and paste it into Nexio Social AI, in the field <b>Address shown after signing in</b>.</p>
+    <textarea id="address" readonly></textarea>
+    <button id="copy" type="button">Copy</button>
+  </div>
 </main>
 <script>
   // Static page, no server: it hands Instagram's one-time code to the app and keeps nothing.
   // Instagram requires an https redirect, and this is the only step that needs one.
+  // The iOS app catches nexio-instagram://, the Android app nexiosocial://.
   const params = new URLSearchParams(window.location.search);
-  const target = "nexiosocial://oauth?" + params.toString();
+  const ios = /iPhone|iPad|iPod/i.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  const target = (ios ? "nexio-instagram" : "nexiosocial") + "://oauth?" + params.toString();
   document.getElementById("open").href = target;
   if (!params.has("code") && !params.has("error")) {
     document.getElementById("message").textContent = "This page is used while signing in to Instagram.";
   } else {
     window.location.replace(target);
+    // Still here after two seconds: the app did not take the answer, so offer it to be copied.
+    setTimeout(function () {
+      document.getElementById("address").value = target;
+      document.getElementById("fallback").style.display = "block";
+    }, 2000);
+    document.getElementById("copy").addEventListener("click", function () {
+      const box = document.getElementById("address");
+      box.select(); box.setSelectionRange(0, box.value.length);
+      if (navigator.clipboard) { navigator.clipboard.writeText(box.value).catch(function () { document.execCommand("copy"); }); }
+      else { document.execCommand("copy"); }
+      this.textContent = "Copied";
+    });
   }
-  history.replaceState(null, "", window.location.pathname);
 </script>
 </body>
 </html>
