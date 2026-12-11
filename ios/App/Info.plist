@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Merged with the keys Xcode generates from build settings. Dark navy instead of the system's white launch screen; the logo appears on the splash screen that follows. -->
+	<key>UILaunchScreen</key>
+	<dict>
+		<key>UIColorName</key>
+		<string>LaunchBackground</string>
+	</dict>
+	<!-- Asked only when the owner taps "Save to Photos" on a finished video. -->
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>Save the finished video to your Photos library when you choose Save to Photos.</string>
+	<!-- Phone-to-phone transfer: Multipeer Connectivity finds the other phone over the local network, and the camera reads the QR code.
+	     Both are asked for only when the owner opens the transfer screen and starts it. -->
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>NEXIO SOCIAL AI connects directly to your other phone to move your workspace. Nothing goes through a server.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_nexio-xfer._tcp</string>
+		<string>_nexio-xfer._udp</string>
+	</array>
+	<key>NSCameraUsageDescription</key>
+	<string>The camera scans the QR code shown on your old phone to move your workspace.</string>
+	<!-- Asked only when the owner taps Record to record their own voiceover. -->
+	<key>NSMicrophoneUsageDescription</key>
+	<string>The microphone records your own voice for a video's voiceover, only while you hold a recording open.</string>
+	<!-- Background refresh: iOS decides when it runs. Used only to tell the owner that scheduled posts are due. -->
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>com.nexiolab.socialai.refresh</string>
+	</array>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>fetch</string>
+	</array>
+</dict>
+</plist>
