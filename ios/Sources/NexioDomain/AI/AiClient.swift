@@ -89,17 +89,93 @@ public struct VideoReference: Sendable {
     public init(id: String, role: String, image: ImageInput) { self.id = id; self.role = role; self.image = image }
 }
 
+/// A Kling Element (a character or an object built from several photos) used in a clip. The prompt names it with `@id`.
+public struct VideoElement: Sendable, Equatable, Codable {
+    /// The name the prompt uses, such as "presenter" or "product".
+    public var id: String
+    /// Kling's own id of the Element.
+    public var elementId: String
+    public init(id: String, elementId: String) { self.id = id; self.elementId = elementId }
+}
+
+/// How a clip is rendered. Every field is optional so a provider keeps its own default when a value is not set.
+public struct VideoRenderOptions: Sendable, Equatable {
+    /// "720p", "1080p" or "4k" for Kling 3.0.
+    public var resolution: String?
+    /// "native" or "off". Off by default in the studio: the voiceover and music are added on the phone.
+    public var audio: String?
+    /// Kling generates several cuts from one prompt unless this is false. One shot per clip is always asked.
+    public var multiShot = false
+    /// The model of the Omni endpoint used when the clip has references or Elements, for a model whose own endpoint cannot take them
+    /// (kling-3.0 -> kling-3.0-omni).
+    public var omniModel: String?
+    public init(resolution: String? = nil, audio: String? = nil, multiShot: Bool = false, omniModel: String? = nil) {
+        self.resolution = resolution; self.audio = audio; self.multiShot = multiShot; self.omniModel = omniModel
+    }
+}
+
 public struct VideoRequest: Sendable {
     public var model: String; public var prompt: String; public var aspectWidth: Int; public var aspectHeight: Int
     public var durationSeconds: Int
-    /// The clip starts exactly on this picture (the previous scene's last frame); nil lets the provider open the shot itself.
+    /// The clip starts exactly on this picture: a frame generated for the scene, or the previous scene's last frame. Never an uploaded
+    /// photo of a person or a product. nil lets the provider open the shot itself.
     public var referenceImage: ImageInput?
-    /// Appearance references used in the whole clip. A provider that cannot take them uses the first as the opening frame instead.
+    /// Appearance references used in the whole clip (Kling `refer_image`). They are never sent as a frame.
     public var references: [VideoReference]
-    public init(model: String, prompt: String, aspectWidth: Int, aspectHeight: Int, durationSeconds: Int, referenceImage: ImageInput? = nil, references: [VideoReference] = []) {
+    /// Kling Elements used in the whole clip (a character or an object built from several photos).
+    public var elements: [VideoElement] = []
+    public var options = VideoRenderOptions()
+    public init(model: String, prompt: String, aspectWidth: Int, aspectHeight: Int, durationSeconds: Int, referenceImage: ImageInput? = nil, references: [VideoReference] = [],
+                elements: [VideoElement] = [], options: VideoRenderOptions = VideoRenderOptions()) {
         self.model = model; self.prompt = prompt; self.aspectWidth = aspectWidth; self.aspectHeight = aspectHeight
         self.durationSeconds = durationSeconds; self.referenceImage = referenceImage; self.references = references
+        self.elements = elements; self.options = options
     }
+}
+
+/// A still picture generated for a scene, used as the first frame of its clip. It shows the scene, never the uploaded photo.
+public struct SceneFrameRequest: Sendable {
+    public var model: String; public var prompt: String
+    public var aspectWidth: Int; public var aspectHeight: Int
+    public var elements: [VideoElement]
+    /// "1k" or "2k" for Kling Image 3.0.
+    public var resolution: String
+    public init(model: String, prompt: String, aspectWidth: Int, aspectHeight: Int, elements: [VideoElement], resolution: String) {
+        self.model = model; self.prompt = prompt; self.aspectWidth = aspectWidth; self.aspectHeight = aspectHeight; self.elements = elements; self.resolution = resolution
+    }
+}
+
+public enum ImageJobState: Sendable {
+    case running
+    case finished(bytes: Data, mimeType: String)
+    case failed(String)
+}
+
+/// A character or object Element to create from photos: one frontal photo and 1 to 3 more from other angles or close up.
+public struct ElementRequest: Sendable {
+    public var name: String
+    public var description: String
+    public var frontal: ImageInput
+    public var others: [ImageInput]
+    /// Kling tag: "o_102" character, "o_104" item.
+    public var tag: String
+    public init(name: String, description: String, frontal: ImageInput, others: [ImageInput], tag: String) {
+        self.name = name; self.description = description; self.frontal = frontal; self.others = others; self.tag = tag
+    }
+}
+
+public enum ElementJobState: Sendable, Equatable {
+    case running
+    case finished(elementId: String)
+    case failed(String)
+}
+
+/// The Kling features beyond plain clips: Elements built from the owner's photos and stills generated for a scene.
+public protocol KlingStudioClient: AiClient {
+    func createElement(_ request: ElementRequest) async throws -> String
+    func pollElement(_ taskId: String) async throws -> ElementJobState
+    func startSceneFrame(_ request: SceneFrameRequest) async throws -> String
+    func pollSceneFrame(_ jobId: String) async throws -> ImageJobState
 }
 
 public enum VideoJobState: Sendable {

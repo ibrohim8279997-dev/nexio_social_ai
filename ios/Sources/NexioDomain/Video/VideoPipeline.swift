@@ -126,16 +126,25 @@ public final class VideoPipeline: Sendable {
     private let lastFrame: (@Sendable (String, Double) async -> ImageInput?)?
     /// Open-source video tools run in a Claude container; nil where there is none (tests).
     private let cloud: CloudStudio?
+    /// How Kling videos are made (resolution, references, check, joining), from KlingConfig.json.
+    private let studio: KlingStudioConfig
+    /// Picture work only the app can do: frames for the check, references prepared from photos. nil in tests.
+    private let tools: VideoMediaTools?
 
     public init(engine: AgentEngine, gateway: AiGateway, videos: VideoRepository, media: MediaRepository, renderer: VideoRenderer,
                 settings: SettingsRepository, activity: ActivityRepository, clock: NexioClock = .system,
                 localSpeech: LocalSpeechSynthesizer? = nil,
                 lastFrame: (@Sendable (String, Double) async -> ImageInput?)? = nil, cloud: CloudStudio? = nil,
+                studio: KlingStudioConfig = KlingStudioConfig(), tools: VideoMediaTools? = nil,
                 loadForAnalysis: @escaping @Sendable (String) throws -> ImageInput, pollMillis: UInt64 = 10_000) {
         self.engine = engine; self.gateway = gateway; self.videos = videos; self.media = media; self.renderer = renderer
         self.settings = settings; self.activity = activity; self.clock = clock; self.localSpeech = localSpeech; self.lastFrame = lastFrame; self.cloud = cloud
+        self.studio = studio; self.tools = tools
         self.loadForAnalysis = loadForAnalysis; self.pollMillis = pollMillis
     }
+
+    /// The Kling studio settings this pipeline uses, for the screens.
+    public var studioConfig: KlingStudioConfig { studio }
 
     @discardableResult
     private func update(_ id: Int64, _ change: (inout VideoProject) -> Void) async throws -> VideoProject {
@@ -370,31 +379,111 @@ public final class VideoPipeline: Sendable {
         try await settings.set(SceneStudio.key(id), scenes.isEmpty ? "" : SceneStudio.encode(scenes))
     }
 
+    /// The owner's presenter photo file; nil when none was chosen or the file is gone.
+    private func presenterFile() async -> MediaFile? {
+        guard let raw = try? await settings.get(SettingKeys.presenterMediaId), let id = Int64(raw), let file = try? await media.byId(id), file.kind == .image else { return nil }
+        return file
+    }
+
     /// The owner's presenter photo, as a small image; nil when none was chosen or the file is gone.
     private func presenterImage() async -> ImageInput? {
-        guard let raw = try? await settings.get(SettingKeys.presenterMediaId), let id = Int64(raw), let file = try? await media.byId(id), file.kind == .image else { return nil }
+        guard let file = await presenterFile() else { return nil }
         return try? loadForAnalysis(media.absolutePath(file))
     }
 
-    /// The product photo of one video, as a small image; nil when none was chosen.
+    /// The presenter's photo prepared as references: a close-up of the face and the whole figure. Never the video's shape.
+    private func presenterReferences(_ file: MediaFile) throws -> [ImageInput] {
+        let path = media.absolutePath(file)
+        if let tools { return try tools.personReferences(at: path) }
+        return [try loadForAnalysis(path)]
+    }
+
+    // MARK: The product, by its ID
+
+    /// The warehouse product of a video with its real photos, checked to belong to it.
+    struct ResolvedProduct: Sendable {
+        let product: Product
+        let files: [MediaFile]
+        let images: [ImageInput]
+    }
+
+    private func warehouse() async -> [Product] {
+        guard let text = try? await settings.get(AutopilotKeys.products), let data = text.data(using: .utf8) else { return [] }
+        return (try? JSONDecoder().decode([Product].self, from: data)) ?? []
+    }
+
+    /// The product of the video, found by its ID in the warehouse, with its 2 to 4 real photos. Stops with a clear error, before anything
+    /// is paid, when the ID is unknown, a photo does not belong to that product, a photo is gone, or there are too few photos.
+    /// nil when the video has no product.
+    func resolveProduct(_ id: Int64) async throws -> ResolvedProduct? {
+        let rawId = ((try await settings.get(SettingKeys.videoProductId(id))) ?? "").trimmingCharacters(in: .whitespaces)
+        let rawMedia = ((try await settings.get(SettingKeys.videoProductMedia(id))) ?? "").trimmingCharacters(in: .whitespaces)
+        if rawId.isEmpty && rawMedia.isEmpty { return nil }
+        let products = await warehouse()
+        let product: Product
+        if !rawId.isEmpty {
+            guard let uuid = UUID(uuidString: rawId), let found = products.first(where: { $0.id == uuid }) else {
+                throw AiException(.invalidRequest, localized("The product of this video (ID \(rawId)) is not in the warehouse any more. Choose the product again.",
+                                                             "Товара этого видео (ID \(rawId)) больше нет на складе. Выберите товар заново.",
+                                                             uz: "Bu video tovari (ID \(rawId)) omborda yo'q. Tovarni qaytadan tanlang."))
+            }
+            if let mid = Int64(rawMedia), !found.allPhotoIds.contains(mid) {
+                throw AiException(.invalidRequest, localized("The product photo of this video (media \(mid)) does not belong to “\(found.name)” (ID \(rawId)). Nothing was sent to Kling. Choose the product again.",
+                                                             "Фото товара в этом видео (медиа \(mid)) не принадлежит товару «\(found.name)» (ID \(rawId)). В Kling ничего не отправлено. Выберите товар заново.",
+                                                             uz: "Bu videodagi tovar rasmi (media \(mid)) «\(found.name)» (ID \(rawId)) tovariga tegishli emas. Kling'ga hech narsa yuborilmadi. Tovarni qaytadan tanlang."))
+            }
+            product = found
+        } else {
+            // A video made before products travelled by ID: its photo must belong to exactly one warehouse product.
+            let owners = products.filter { p in Int64(rawMedia).map { p.allPhotoIds.contains($0) } ?? false }
+            guard owners.count == 1, let found = owners.first else {
+                throw AiException(.invalidRequest, localized("The product photo of this video belongs to no single warehouse product. Choose the product again (Product photo > Change).",
+                                                             "Фото товара в этом видео не привязано к одному товару склада. Выберите товар заново («Фото товара» → «Сменить»).",
+                                                             uz: "Bu videodagi tovar rasmi ombordagi bitta tovarga bog'lanmagan. Tovarni qaytadan tanlang («Tovar rasmi» → «Almashtirish»)."))
+            }
+            product = found
+            try await settings.set(SettingKeys.videoProductId(id), found.id.uuidString)
+        }
+        var files: [MediaFile] = []
+        for mid in product.allPhotoIds.prefix(studio.maxProductPhotos) {
+            guard let f = try await media.byId(mid), f.kind == .image else {
+                throw AiException(.invalidRequest, localized("A photo of “\(product.name)” (media \(mid)) is missing from the Media Library. Add it again in the warehouse.",
+                                                             "Фото товара «\(product.name)» (медиа \(mid)) пропало из медиатеки. Добавьте его снова на складе.",
+                                                             uz: "«\(product.name)» rasmi (media \(mid)) Media kutubxonasida yo'q. Uni omborda qayta qo'shing."))
+            }
+            files.append(f)
+        }
+        guard files.count >= studio.minProductPhotos else {
+            throw AiException(.invalidRequest, localized("“\(product.name)” has \(files.count) photo(s); a video needs \(studio.minProductPhotos) to \(studio.maxProductPhotos) real photos of the product from different angles. Add them in Autopilot > Warehouse.",
+                                                         "У товара «\(product.name)» \(files.count) фото, а для видео нужно \(studio.minProductPhotos)–\(studio.maxProductPhotos) реальных фото товара с разных сторон. Добавьте их: Автопилот → Склад.",
+                                                         uz: "«\(product.name)» tovarida \(files.count) ta rasm bor; video uchun tovarning turli tomondan \(studio.minProductPhotos)–\(studio.maxProductPhotos) ta haqiqiy rasmi kerak. Ularni qo'shing: Avtopilot → Ombor."))
+        }
+        let images = try files.map { f -> ImageInput in
+            let path = media.absolutePath(f)
+            return try tools?.productReference(at: path) ?? loadForAnalysis(path)
+        }
+        return ResolvedProduct(product: product, files: files, images: images)
+    }
+
+    /// The main product photo of one video, as a small image; nil when there is no usable product.
     private func productImage(_ id: Int64) async -> ImageInput? {
-        guard let raw = try? await settings.get(SettingKeys.videoProductMedia(id)), let mid = Int64(raw), let file = try? await media.byId(mid), file.kind == .image else { return nil }
+        guard let product = try? await resolveProduct(id), let file = product.files.first else { return nil }
         return try? loadForAnalysis(media.absolutePath(file))
     }
 
-    /// An exact description of how the product really looks, written once by a vision model from the product photo and kept until the photo
-    /// changes. Video models draw a product from words: "smartwatch" gives a big square watch even when the product is a slim band, so the
-    /// shape, proportions and size must be spelled out in every scene. Nil without a product photo or a vision model.
+    /// An exact description of how the product really looks, written once by a vision model from its photos and kept until the photos
+    /// change. It goes into the prompt next to the product's Element. Nil without a product or a vision model.
     func productLook(_ id: Int64) async -> String? {
-        guard let raw = try? await settings.get(SettingKeys.videoProductMedia(id)), !raw.isEmpty, let image = await productImage(id) else { return nil }
+        guard let resolved = try? await resolveProduct(id), let first = resolved.files.first else { return nil }
+        let stamp = resolved.product.id.uuidString + ":" + resolved.files.map { String($0.id) }.joined(separator: ",")
         let key = SettingKeys.videoProductLook(id)
-        if let saved = (try? await settings.get(key)) ?? nil, saved.hasPrefix(raw + "|") { return String(saved.dropFirst(raw.count + 1)) }
-        guard let p = try? await videos.byId(id),
+        if let saved = (try? await settings.get(key)) ?? nil, saved.hasPrefix(stamp + "|") { return String(saved.dropFirst(stamp.count + 1)) }
+        guard let image = try? loadForAnalysis(media.absolutePath(first)), let p = try? await videos.byId(id),
               let answer = try? await gateway.complete(role: .video, system: SceneStudio.productLookSystem,
                                                        messages: [.user(SceneStudio.productLookPrompt(brief: brief(p)), images: [image])], capability: .vision) else { return nil }
         let look = answer.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !look.isEmpty else { return nil }
-        try? await settings.set(key, raw + "|" + look)
+        try? await settings.set(key, stamp + "|" + look)
         return look
     }
 
@@ -402,6 +491,9 @@ public final class VideoPipeline: Sendable {
     private func brief(_ p: VideoProject) -> String {
         [p.objective, p.script, p.storyboard, p.visualDirection].filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.joined(separator: "\n\n")
     }
+
+    /// Claude when the owner has an Anthropic key; otherwise the agent's own model.
+    private func claudeIfAvailable() async -> ProviderType? { await gateway.has(.anthropic) ? .anthropic : nil }
 
     /// Asks the Video agent whether the idea is enough to write the film. Returns the questions to ask the owner; empty means go ahead.
     public func clarify(_ id: Int64) async throws -> [SceneStudio.Question] {
@@ -417,47 +509,80 @@ public final class VideoPipeline: Sendable {
         } catch is AiException { return [] }
     }
 
-    /// Asks the Video agent to split the script into scenes. Replaces the list only when the answer is usable.
-    /// It also fills the voiceover and the caption when the owner left them empty.
+    /// Claude, as the director, writes the shot list; each shot's Kling prompt is built from it with the template. Replaces the list only
+    /// when the answer is usable. It also fills the voiceover and the caption when the owner left them empty.
     @discardableResult
     public func planScenes(_ id: Int64) async throws -> [VideoScene] {
         guard let p = try await videos.byId(id) else { throw AiException(.invalidRequest, Msg.projectGone()) }
         let brief = brief(p)
         guard !brief.isEmpty else { throw AiException(.invalidRequest, Msg.approveConceptFirst()) }
-        let presenter = await presenterImage() != nil
-        var system = presenter ? SceneStudio.system + "\n\n" + SceneStudio.presenterRule : SceneStudio.system
-        if let look = await productLook(id) { system += "\n\n" + SceneStudio.productRule(look) }
-        let answer = try await gateway.complete(role: .video, system: system,
-                                                messages: [.user(SceneStudio.prompt(brief: brief, totalSeconds: p.durationSeconds, aspect: "\(p.aspectWidth):\(p.aspectHeight)", presenter: presenter,
-                                                                                    speak: await voiceLanguage(id)))])
-        let plan = SceneStudio.parsePlan(answer.text, totalSeconds: p.durationSeconds)
-        guard !plan.scenes.isEmpty else { throw AiException(.server, Msg.planUnreadable()) }
-        try await saveScenes(id, plan.scenes)
-        try await update(id) {
-            if $0.voiceoverText.trimmingCharacters(in: .whitespaces).isEmpty { $0.voiceoverText = plan.voiceover }
-            if $0.captionText.trimmingCharacters(in: .whitespaces).isEmpty { $0.captionText = plan.caption }
+        let presenter = await presenterFile() != nil
+        let product = try await resolveProduct(id)
+        let look = product == nil ? nil : await productLook(id)
+        let task = KlingDirector.prompt(brief: brief, totalSeconds: p.durationSeconds, aspect: "\(p.aspectWidth):\(p.aspectHeight)", presenter: presenter,
+                                        product: product.map { (id: $0.product.id.uuidString, name: $0.product.name, look: look) }, config: studio,
+                                        speak: await voiceLanguage(id), captionLanguage: SceneStudio.textLanguage)
+        let answer = try await gateway.complete(role: .video, system: KlingDirector.system, messages: [.user(task)], only: await claudeIfAvailable())
+        var scenes: [VideoScene] = [], voiceover = "", caption = ""
+        if let plan = try KlingDirector.parse(answer.text, totalSeconds: p.durationSeconds, config: studio, productId: product?.product.id.uuidString,
+                                              productName: product?.product.name, productLook: look) {
+            scenes = plan.scenes; voiceover = plan.voiceover; caption = plan.caption
+            await writeLog(id) { $0.shotList = answer.text; $0.styleBible = plan.styleBible; $0.entries = [] }
+        } else {
+            // An answer in the older scene format still works: each scene prompt is put through the template when it is shot.
+            let legacy = SceneStudio.parsePlan(answer.text, totalSeconds: p.durationSeconds)
+            guard !legacy.scenes.isEmpty else { throw AiException(.server, Msg.planUnreadable()) }
+            scenes = legacy.scenes; voiceover = legacy.voiceover; caption = legacy.caption
+            await writeLog(id) { $0.shotList = answer.text; $0.styleBible = nil; $0.entries = [] }
         }
-        return plan.scenes
+        try await saveScenes(id, scenes)
+        try await update(id) {
+            if $0.voiceoverText.trimmingCharacters(in: .whitespaces).isEmpty { $0.voiceoverText = voiceover }
+            if $0.captionText.trimmingCharacters(in: .whitespaces).isEmpty { $0.captionText = caption }
+        }
+        return scenes
     }
 
-    /// The whole video from one tap: plan the scenes if there are none, generate every missing clip in order, join them with the voice.
-    /// Each scene starts from the last frame of the one before it (the first from the presenter photo), so the cuts connect.
-    public func generateVideo(_ id: Int64, onStage: @escaping @Sendable (String) -> Void = { _ in }, onProgress: @escaping @Sendable (Int) -> Void = { _ in }) async throws {
+    /// The quality the clips of this video are being made at.
+    public func renderQuality(_ id: Int64) async -> RenderQuality {
+        guard studio.draftPreview else { return .final }
+        let raw = (try? await settings.get(SettingKeys.videoRenderQuality(id))) ?? nil
+        return raw.flatMap(RenderQuality.init(rawValue:)) ?? .draft
+    }
+
+    /// The whole video from one tap: plan the shots if there are none, generate every missing clip in order (each checked by Claude), join
+    /// them with the voice. Without `quality`, a new video starts as a cheaper preview when the studio is set so.
+    public func generateVideo(_ id: Int64, quality: RenderQuality? = nil, onStage: @escaping @Sendable (String) -> Void = { _ in }, onProgress: @escaping @Sendable (Int) -> Void = { _ in }) async throws {
+        if let quality { try await settings.set(SettingKeys.videoRenderQuality(id), quality.rawValue) }
         try await shootScenes(id, onStage: onStage, onProgress: { onProgress(5 + $0 * 80 / 100) })
         onStage(localized("Joining the scenes and adding the voice…", "Склеиваю сцены и добавляю голос…", uz: "Sahnalar birlashtirilib, ovoz qo'shilyapti…"))
         try await assembleScenes(id, onProgress: { onProgress(85 + $0 * 15 / 100) })
     }
 
+    /// After the owner approved the preview: every clip is made again at the final quality, from the same shots and the same first frames.
+    public func renderFinal(_ id: Int64, onStage: @escaping @Sendable (String) -> Void = { _ in }, onProgress: @escaping @Sendable (Int) -> Void = { _ in }) async throws {
+        var all = try await scenes(id)
+        guard !all.isEmpty else { throw AiException(.invalidRequest, Msg.approveConceptFirst()) }
+        for i in all.indices {
+            if let old = all[i].clipMediaId, let file = try? await media.byId(old) { try? await media.delete(file) }
+            all[i].clipMediaId = nil; all[i].check = nil; all[i].attempts = nil; all[i].failure = nil; all[i].pendingJob = nil; all[i].quality = nil
+        }
+        try await saveScenes(id, all)
+        try await generateVideo(id, quality: .final, onStage: onStage, onProgress: onProgress)
+    }
+
     private func claudeSwitchedOn(_ id: Int64) async throws -> Bool { try await settings.get(SettingKeys.videoUseClaude(id)) == "1" }
 
-    /// Makes the scene list: Claude writes it when the idea needs that (or `use_claude` is on); otherwise, or when Claude cannot be reached,
-    /// the owner's own text becomes the scenes and goes to Kling as it is.
+    /// Makes the shot list. Claude writes it; the owner's raw text goes to Kling only when Claude cannot be reached and the studio
+    /// allows it (`allowRawIdeaFallback`), because a raw idea makes weak, inconsistent shots.
     private func planOrUseIdea(_ id: Int64) async throws {
         guard let p = try await videos.byId(id) else { throw AiException(.invalidRequest, Msg.projectGone()) }
         let idea = brief(p)
-        if SceneStudio.PromptPolicy.needsClaude(idea: idea, useClaude: try await claudeSwitchedOn(id)) {
-            do { try await planScenes(id); return }
-            catch let e as AiException where !idea.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && e.error != .invalidRequest { /* Claude is down: use the idea */ }
+        do { try await planScenes(id); return }
+        catch let e as AiException where e.error != .invalidRequest && !idea.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            guard studio.allowRawIdeaFallback else {
+                throw AiException(e.error, localized("Claude could not write the shot list, so nothing was sent to Kling: ", "Claude не смог написать шот-лист, поэтому в Kling ничего не отправлено: ", uz: "Claude shot-listni yoza olmadi, shuning uchun Kling'ga hech narsa yuborilmadi: ") + e.message)
+            }
         }
         let scenes = SceneStudio.PromptPolicy.directScenes(idea: idea, totalSeconds: p.durationSeconds)
         guard !scenes.isEmpty else { throw AiException(.invalidRequest, localized("Write your idea first.", "Сначала напишите свою идею.", uz: "Avval g'oyangizni yozing.")) }
@@ -467,7 +592,7 @@ public final class VideoPipeline: Sendable {
     /// Plans the scenes when there are none and generates every clip still missing, in order. Progress runs 0...100.
     private func shootScenes(_ id: Int64, onStage: @escaping @Sendable (String) -> Void, onProgress: @escaping @Sendable (Int) -> Void) async throws {
         if try await scenes(id).isEmpty {
-            onStage(localized("Writing the scenes…", "Пишу сцены…", uz: "Sahnalarni yozyapman…")); onProgress(0)
+            onStage(localized("Writing the shot list…", "Пишу шот-лист…", uz: "Shot-list yozilyapti…")); onProgress(0)
             try await planOrUseIdea(id)
         }
         let all = try await scenes(id)
@@ -479,69 +604,270 @@ public final class VideoPipeline: Sendable {
         }
     }
 
-    /// Generates the clip of one scene with the video provider. A scene that already has a clip is generated again only on request.
+    // MARK: One shot
+
+    /// A scene the owner typed (or written in the older format) is treated as a shot whose action is its text. Like before, it shows the
+    /// presenter and the product when the video has them, and continues the scene before it.
+    private func shotOf(_ scene: VideoScene, presenter: Bool, product: ResolvedProduct?) -> Shot {
+        if let shot = scene.shot { return shot }
+        var uses: [String] = []
+        if presenter { uses.append(KlingPrompt.presenterTag) }
+        if product != nil { uses.append(KlingPrompt.productTag) }
+        return Shot(seconds: scene.seconds, uses: uses, subject: "", action: scene.prompt, continuesPrevious: true, productId: product?.product.id.uuidString)
+    }
+
+    /// Generates the clip of one scene, lets Claude check it, and makes it again (up to the studio's limit) while the check fails. A clip that
+    /// still fails is kept and marked for the owner. A scene that already has a clip is generated again only on request.
     public func generateScene(_ id: Int64, sceneId: UUID, onProgress: @escaping @Sendable (Int) -> Void = { _ in }) async throws {
-        guard let p = try await videos.byId(id) else { throw AiException(.invalidRequest, Msg.projectGone()) }
-        var all = try await scenes(id)
-        guard let index = all.firstIndex(where: { $0.id == sceneId }) else { return }
-        let scene = all[index]
-        guard !scene.prompt.trimmingCharacters(in: .whitespaces).isEmpty else { throw AiException(.invalidRequest, Msg.approveConceptFirst()) }
+        guard try await videos.byId(id) != nil else { throw AiException(.invalidRequest, Msg.projectGone()) }
+        guard let start = try await scenes(id).first(where: { $0.id == sceneId }) else { return }
+        guard !start.prompt.trimmingCharacters(in: .whitespaces).isEmpty else { throw AiException(.invalidRequest, Msg.approveConceptFirst()) }
         func save(_ change: (inout VideoScene) -> Void) async throws {
             var latest = try await scenes(id)
             if let i = latest.firstIndex(where: { $0.id == sceneId }) { change(&latest[i]); try await saveScenes(id, latest) }
         }
         do {
-            let job: VideoJob
-            if let pending = scene.pendingJob {
-                // Interrupted last time: the provider is still making (and billing) this clip, so wait for that one.
-                job = pending.job
-            } else {
-                // The owner's face and product are appearance references in every scene, never a frame: the presenter is in the whole video,
-                // moving, and the photo itself is never shown. A provider that cannot take references opens the clip on the first one instead.
-                // Each scene after the first opens on the frame where the one before it is cut, so the cuts connect.
-                var references: [VideoReference] = []
-                if let face = await presenterImage() {
-                    references.append(VideoReference(id: "presenter", role: "the presenter: keep exactly this face, hair, skin, build and clothes", image: face))
+            // The product and its photos are checked first: a wrong product stops here, before anything is paid.
+            let product = try await resolveProduct(id)
+            let canCheck = studio.qcEnabled && tools != nil
+            let attempts = 1 + (canCheck ? studio.qcMaxRetries : 0)
+            for attempt in 1...attempts {
+                try Task.checkCancellation()
+                let shot = try await shootOnce(id, sceneId: sceneId, product: product, attempt: attempt, onProgress: { p in onProgress(min(99, ((attempt - 1) * 100 + p) / attempts)) })
+                let check = await checkClip(shot.clip, scene: shot.scene, product: product, presenter: shot.presenterImages)
+                try await save { $0.check = check; $0.attempts = attempt }
+                await writeLog(id) { log in
+                    if let i = log.entries.lastIndex(where: { $0.scene == shot.index + 1 && $0.attempt == attempt }) { log.entries[i].check = check }
                 }
-                // The product photo goes with every scene: a scene without it gets whatever the model imagines from the product's name.
-                if let product = await productImage(id) {
-                    references.append(VideoReference(id: "product", role: "the product: keep exactly this shape, proportions, size, colours and label", image: product))
-                }
-                var reference: ImageInput?
-                if index > 0, let previous = all[index - 1].clipMediaId, let clip = try? await media.byId(previous), let lastFrame {
-                    reference = await lastFrame(media.absolutePath(clip), Double(all[index - 1].seconds))
-                }
-                // Scenes written before the look was known still get it, so the product is never left to the model's guess.
-                var prompt = scene.prompt
-                if let look = await productLook(id), !prompt.contains(look) {
-                    prompt += "\n\nThe product, exactly as it really is (this overrides any other description of the product above): " + look
-                }
-                job = try await gateway.startVideo(role: .video, prompt: prompt, aspectWidth: p.aspectWidth, aspectHeight: p.aspectHeight, seconds: scene.seconds,
-                                                   reference: reference, references: references)
-                try await save { $0.pendingJob = VideoScene.PendingJob(job) }
+                if check.verdict != .failed || attempt == attempts { onProgress(100); return }
+                // Not good enough and tries are left: the clip is dropped and made again.
+                try await save { $0.clipMediaId = nil; $0.generatedWith = nil }
+                try? await media.delete(shot.clip)
             }
-            for poll in 0..<Self.maxPolls {
-                try await Task.sleep(nanoseconds: pollMillis * 1_000_000)
-                onProgress(min(90, poll * 5))
-                switch try await gateway.pollVideo(role: .video, job: job, seconds: scene.seconds) {
-                case .running: continue
-                case .failed(let message):
-                    try? await save { $0.pendingJob = nil }
-                    throw AiException(.server, message)
-                case .finished(let bytes, let mime):
-                    let clip = try await media.store(bytes: bytes, kind: .video, mimeType: mime, name: "\(p.title) scene \(index + 1).mp4", source: .sceneClip)
-                    try await save { $0.clipMediaId = clip.id; $0.failure = nil; $0.generatedWith = job.label; $0.pendingJob = nil }
-                    onProgress(100)
-                    all = try await scenes(id)
-                    return
-                }
-            }
-            // Out of patience, not failed: the job stays, and the next run waits for it again.
-            throw AiException(.server, Msg.videoTimeout(job.jobId))
         } catch let e as AiException {
             try? await save { $0.failure = e.message }
             throw e
         }
+    }
+
+    private struct ShotResult { let clip: MediaFile; let scene: VideoScene; let index: Int; let presenterImages: [ImageInput] }
+
+    /// One try at one clip: references, first frame, prompt, the Kling job, and the clip stored in the Media Library.
+    private func shootOnce(_ id: Int64, sceneId: UUID, product: ResolvedProduct?, attempt: Int, onProgress: @escaping @Sendable (Int) -> Void) async throws -> ShotResult {
+        guard let p = try await videos.byId(id) else { throw AiException(.invalidRequest, Msg.projectGone()) }
+        let all = try await scenes(id)
+        guard let index = all.firstIndex(where: { $0.id == sceneId }) else { throw AiException(.invalidRequest, Msg.projectGone()) }
+        let scene = all[index]
+        func save(_ change: (inout VideoScene) -> Void) async throws {
+            var latest = try await scenes(id)
+            if let i = latest.firstIndex(where: { $0.id == sceneId }) { change(&latest[i]); try await saveScenes(id, latest) }
+        }
+        let quality = await renderQuality(id)
+        let presenter = await presenterFile()
+        let shot = shotOf(scene, presenter: presenter != nil, product: product)
+        let usesPresenter = shot.hasPresenter && presenter != nil
+        let usesProduct = shot.hasProduct && product != nil
+        var presenterImages: [ImageInput] = []
+        if usesPresenter, let presenter { presenterImages = try presenterReferences(presenter) }
+
+        let job: VideoJob
+        if let pending = scene.pendingJob {
+            // Interrupted last time: the provider is still making (and billing) this clip, so wait for that one.
+            job = pending.job
+        } else {
+            // The face and the product are references for the whole clip (Elements built from their photos, or refer_image), never a frame:
+            // the uploaded photos are never shown.
+            var elements: [VideoElement] = [], references: [VideoReference] = [], files: [RenderLogFile] = []
+            var sources: [ImageInput] = []
+            if usesPresenter, let presenter {
+                sources += presenterImages
+                files.append(RenderLogFile(role: KlingPrompt.presenterTag, mediaId: presenter.id, name: presenter.displayName, sha256: presenter.sha256))
+                if studio.useElements && presenterImages.count >= 2 {
+                    elements.append(try await element(KlingPrompt.presenterTag, files: [presenter], images: presenterImages, name: "Presenter",
+                                                      description: "The brand presenter: keep this exact face, hair, skin tone, build and clothes.", tag: "o_102"))
+                } else if let face = presenterImages.first {
+                    references.append(VideoReference(id: KlingPrompt.presenterTag, role: "the presenter, with exactly this face, hair, skin tone, build and clothes", image: face))
+                }
+            }
+            if usesProduct, let product {
+                sources += product.images
+                files += product.files.map { RenderLogFile(role: KlingPrompt.productTag, mediaId: $0.id, name: $0.displayName, sha256: $0.sha256) }
+                if studio.useElements && product.images.count >= 2 {
+                    elements.append(try await element(KlingPrompt.productTag, files: product.files, images: product.images, name: product.product.name,
+                                                      description: "Product \(product.product.name): keep this exact shape, size, colours, logo and text.", tag: "o_104"))
+                } else {
+                    for (i, image) in product.images.enumerated() {
+                        // Names that are not part of each other, as Kling asks: @product, @view2, @view3.
+                        references.append(VideoReference(id: i == 0 ? KlingPrompt.productTag : "view\(i + 1)",
+                                                         role: i == 0 ? "the product, with exactly this shape, size, colours, logo and text" : "another photo of @\(KlingPrompt.productTag)", image: image))
+                    }
+                }
+            }
+
+            // The prompt: the shot from the template (the owner's own edits to a planned shot are kept as written).
+            let look = usesProduct ? await productLook(id) : nil
+            var prompt = scene.shot == nil ? KlingPrompt.render(shot, config: studio, productName: usesProduct ? product?.product.name : nil, productLook: look) : scene.prompt
+            // A reference that is not there must not be named: Kling would not know it.
+            if !usesPresenter { prompt = prompt.replacingOccurrences(of: "@\(KlingPrompt.presenterTag)", with: "the presenter") }
+            if !usesProduct { prompt = prompt.replacingOccurrences(of: "@\(KlingPrompt.productTag)", with: "the product") }
+
+            // The first frame: the previous shot's cut for a continuous move, else a new still of this scene with the presenter in it.
+            var firstFrame: ImageInput?, firstFrameNote = "none", openingId: Int64?
+            if shot.continuesPrevious, index > 0, let previous = all[index - 1].clipMediaId, let clip = try? await media.byId(previous), let lastFrame {
+                firstFrame = await lastFrame(media.absolutePath(clip), Double(all[index - 1].seconds))
+                if firstFrame != nil { firstFrameNote = "previous shot's last frame" }
+            }
+            let wantsOpening = studio.openingFrame == "always" || (studio.openingFrame == "presenter" && usesPresenter)
+            if firstFrame == nil, wantsOpening, !elements.isEmpty {
+                let opening = try await openingFrame(id, scene: scene, shot: shot, index: index, project: p, elements: elements, sources: sources,
+                                                     productName: usesProduct ? product?.product.name : nil)
+                firstFrame = opening.image; openingId = opening.mediaId; firstFrameNote = "generated still (media \(opening.mediaId))"
+            }
+            // The last guard: an uploaded photo is never the first frame of a clip.
+            if let frame = firstFrame, let tools, sources.contains(where: { tools.looksAlike(frame.bytes, $0.bytes) }) {
+                throw AiException(.invalidRequest, localized("The first frame of scene \(index + 1) is the uploaded photo itself, so the clip was not made. Generate the scene again.",
+                                                             "Стартовый кадр сцены \(index + 1) совпадает с загруженным фото, поэтому клип не создан. Создайте сцену заново.",
+                                                             uz: "\(index + 1)-sahnaning birinchi kadri yuklangan rasmning o'zi, shuning uchun klip yaratilmadi. Sahnani qayta yarating."))
+            }
+
+            let options = VideoRenderOptions(resolution: studio.resolution(quality), audio: studio.audio, multiShot: false, omniModel: studio.omniModel)
+            var entry = RenderLogEntry(at: clock.now(), scene: index + 1, attempt: attempt, quality: quality.rawValue, productId: usesProduct ? product?.product.id.uuidString : nil,
+                                       productName: usesProduct ? product?.product.name : nil, references: files, elements: elements, firstFrame: firstFrameNote, prompt: prompt,
+                                       kling: ["resolution": options.resolution ?? "", "duration": String(scene.seconds), "aspect": "\(p.aspectWidth):\(p.aspectHeight)",
+                                               "audio": options.audio ?? "", "multi_shot": "false", "omni_model": options.omniModel ?? "",
+                                               "references": references.map(\.id).joined(separator: ","), "first_frame": firstFrame == nil ? "no" : "yes"])
+            do {
+                job = try await gateway.startVideo(role: .video, prompt: prompt, aspectWidth: p.aspectWidth, aspectHeight: p.aspectHeight, seconds: scene.seconds,
+                                                   reference: firstFrame, references: references, elements: elements, options: options)
+            } catch let e as AiException {
+                entry.error = e.message
+                await writeLog(id) { $0.entries.append(entry) }
+                throw e
+            }
+            entry.jobId = job.jobId; entry.kling["model"] = job.label
+            await writeLog(id) { $0.entries.append(entry) }
+            try await save { $0.pendingJob = VideoScene.PendingJob(job); $0.openingFrameMediaId = openingId ?? $0.openingFrameMediaId }
+        }
+        for poll in 0..<Self.maxPolls {
+            try await Task.sleep(nanoseconds: pollMillis * 1_000_000)
+            onProgress(min(90, poll * 5))
+            switch try await gateway.pollVideo(role: .video, job: job, seconds: scene.seconds) {
+            case .running: continue
+            case .failed(let message):
+                try? await save { $0.pendingJob = nil }
+                await writeLog(id) { log in if let i = log.entries.lastIndex(where: { $0.jobId == job.jobId }) { log.entries[i].error = message } }
+                throw AiException(.server, message)
+            case .finished(let bytes, let mime):
+                let clip = try await media.store(bytes: bytes, kind: .video, mimeType: mime, name: "\(p.title) scene \(index + 1).mp4", source: .sceneClip)
+                try await save { $0.clipMediaId = clip.id; $0.failure = nil; $0.generatedWith = job.label; $0.pendingJob = nil; $0.quality = quality.rawValue }
+                onProgress(100)
+                let saved = try await scenes(id).first(where: { $0.id == sceneId }) ?? scene
+                return ShotResult(clip: clip, scene: saved, index: index, presenterImages: presenterImages)
+            }
+        }
+        // Out of patience, not failed: the job stays, and the next run waits for it again.
+        throw AiException(.server, Msg.videoTimeout(job.jobId))
+    }
+
+    // MARK: Elements and first frames
+
+    /// The Kling Element of the presenter or the product, built once from its photos and reused while the photos stay the same.
+    private func element(_ role: String, files: [MediaFile], images: [ImageInput], name: String, description: String, tag: String) async throws -> VideoElement {
+        let hash = String(Hashing.sha256(Data((role + "|" + files.map(\.sha256).joined(separator: ",")).utf8)).prefix(24))
+        let key = SettingKeys.klingElement(role, hash)
+        var saved = ((try? await settings.get(key)) ?? nil)?.trimmingCharacters(in: .whitespaces) ?? ""
+        if !saved.isEmpty && !saved.hasPrefix("task:") { return VideoElement(id: role, elementId: saved) }
+        if saved.isEmpty {
+            let task = try await gateway.createElement(role: .video, ElementRequest(name: name, description: description, frontal: images[0], others: Array(images.dropFirst().prefix(3)), tag: tag))
+            saved = "task:" + task
+            try await settings.set(key, saved)
+        }
+        let task = String(saved.dropFirst("task:".count))
+        for _ in 0..<Self.maxPolls {
+            try await Task.sleep(nanoseconds: pollMillis * 1_000_000)
+            switch try await gateway.pollElement(role: .video, taskId: task) {
+            case .running: continue
+            case .finished(let elementId):
+                try await settings.set(key, elementId)
+                return VideoElement(id: role, elementId: elementId)
+            case .failed(let message):
+                try await settings.set(key, "")
+                throw AiException(.server, localized("Kling could not build the reference of the \(role) from its photos: ", "Kling не смог собрать референс (\(role)) из фото: ", uz: "Kling rasmlardan (\(role)) referensini yig'a olmadi: ") + message)
+            }
+        }
+        throw AiException(.server, Msg.videoTimeout(task))
+    }
+
+    /// A new still of the scene with the Elements in it, used as the clip's first frame. Made once per scene; a final render starts on the
+    /// same still. A still that turns out to be one of the uploaded photos is thrown away and made again once.
+    private func openingFrame(_ id: Int64, scene: VideoScene, shot: Shot, index: Int, project p: VideoProject, elements: [VideoElement], sources: [ImageInput],
+                              productName: String?) async throws -> (image: ImageInput, mediaId: Int64) {
+        if let mid = scene.openingFrameMediaId, let file = try? await media.byId(mid),
+           let bytes = try? Data(contentsOf: URL(fileURLWithPath: media.absolutePath(file))) {
+            return (ImageInput(mimeType: file.mimeType, bytes: bytes), mid)
+        }
+        let prompt = KlingPrompt.openingFrame(shot, config: studio, productName: productName)
+        for _ in 0..<2 {
+            let job = try await gateway.startSceneFrame(role: .video, model: studio.imageModel, prompt: prompt, aspectWidth: p.aspectWidth, aspectHeight: p.aspectHeight,
+                                                        elements: Array(elements.prefix(3)), resolution: studio.imageResolution)
+            var still: (Data, String)?
+            for _ in 0..<Self.maxPolls {
+                try await Task.sleep(nanoseconds: pollMillis * 1_000_000)
+                switch try await gateway.pollSceneFrame(role: .video, job: job) {
+                case .running: continue
+                case .failed(let message): throw AiException(.server, message)
+                case .finished(let bytes, let mime): still = (bytes, mime)
+                }
+                break
+            }
+            guard let found = still else { throw AiException(.server, Msg.videoTimeout(job.jobId)) }
+            let bytes = found.0, mime = found.1
+            if let tools, sources.contains(where: { tools.looksAlike(bytes, $0.bytes) }) { continue }
+            let file = try await media.store(bytes: bytes, kind: .image, mimeType: mime, name: "\(p.title) scene \(index + 1) first frame.png", source: .sceneClip)
+            return (ImageInput(mimeType: mime, bytes: bytes), file.id)
+        }
+        throw AiException(.server, localized("Kling returned the uploaded photo instead of a new frame of the scene twice. Scene \(index + 1) was not made.",
+                                             "Kling дважды вернул загруженное фото вместо нового кадра сцены. Сцена \(index + 1) не создана.",
+                                             uz: "Kling ikki marta sahnaning yangi kadri o'rniga yuklangan rasmni qaytardi. \(index + 1)-sahna yaratilmadi."))
+    }
+
+    // MARK: Checking a clip
+
+    /// Claude looks at a few frames of the clip next to the product and face photos. Without frames or a vision model the clip is kept as
+    /// not checked: the check never blocks a video by itself.
+    private func checkClip(_ clip: MediaFile, scene: VideoScene, product: ResolvedProduct?, presenter: [ImageInput]) async -> ShotCheck {
+        guard studio.qcEnabled, let tools else { return ShotCheck(verdict: .notChecked) }
+        let frames = await tools.frames(ofVideoAt: media.absolutePath(clip), count: studio.qcFramesPerShot, upTo: Double(scene.seconds))
+        guard !frames.isEmpty else { return ShotCheck(verdict: .notChecked, issues: [localized("The frames could not be read.", "Не удалось прочитать кадры.", uz: "Kadrlarni o'qib bo'lmadi.")]) }
+        let shot = scene.shot
+        let showsProduct = shot?.hasProduct ?? (product != nil)
+        let showsPresenter = shot?.hasPresenter ?? !presenter.isEmpty
+        let productImages = showsProduct ? Array((product?.images ?? []).prefix(2)) : []
+        let faceImages = showsPresenter ? Array(presenter.prefix(1)) : []
+        let prompt = KlingDirector.checkPrompt(shot: shot, productName: product?.product.name, productImages: productImages.count, presenterImages: faceImages.count, frames: frames.count)
+        do {
+            let answer = try await gateway.complete(role: .qualityControl, system: KlingDirector.checkSystem, messages: [.user(prompt, images: productImages + faceImages + frames)],
+                                                    capability: .vision, only: await claudeIfAvailable())
+            return KlingDirector.parseCheck(answer.text) ?? ShotCheck(verdict: .notChecked, issues: [localized("The check's answer could not be read.", "Ответ проверки не удалось прочитать.", uz: "Tekshiruv javobini o'qib bo'lmadi.")])
+        } catch {
+            return ShotCheck(verdict: .notChecked, issues: [(error as? AiException)?.message ?? error.localizedDescription])
+        }
+    }
+
+    // MARK: The log
+
+    /// The log of one video: product, reference files, the prompt of every shot, the Kling settings and the check. Kept in the settings.
+    public func renderLog(_ id: Int64) async -> RenderLog {
+        guard let text = try? await settings.get(RenderLog.key(id)), let data = text.data(using: .utf8),
+              let log = try? JSONDecoder().decode(RenderLog.self, from: data) else { return RenderLog(projectId: id) }
+        return log
+    }
+
+    private func writeLog(_ id: Int64, _ change: (inout RenderLog) -> Void) async {
+        var log = await renderLog(id)
+        change(&log)
+        if log.entries.count > RenderLog.maxEntries { log.entries.removeFirst(log.entries.count - RenderLog.maxEntries) }
+        try? await settings.set(RenderLog.key(id), VideoTimeline.encode(log))
     }
 
     /// The spoken text, when there is none: written from the scenes, in the voice language. Never stops the video; without it the video is silent.
@@ -713,6 +1039,21 @@ public final class VideoPipeline: Sendable {
                                 voiceoverPath: voiceover.map { media.absolutePath($0) }, musicPath: music.map { media.absolutePath($0) }, voiceVolume: lv.voice, musicVolume: lv.music)
             // The provider may have made a clip longer than planned (it makes only some lengths); each is cut to its scene.
             spec.clipSeconds = usable.map { Double($0.seconds) }
+            spec.transitionSeconds = studio.transitionSeconds
+            spec.frameRate = studio.outputFrameRate > 0 ? studio.outputFrameRate : nil
+            spec.bitsPerPixel = studio.bitsPerPixel
+            spec.musicFadeSeconds = studio.musicFadeSeconds
+            // Shots Claude did not pass after every retry are named for the owner, next to the preview.
+            let flagged = all.enumerated().filter { $0.element.check?.verdict == .failed }
+            if !flagged.isEmpty {
+                let list = flagged.map { "\($0.offset + 1): " + ($0.element.check?.issues.joined(separator: "; ") ?? "") }.joined(separator: "\n")
+                note = localized("Check the scenes that did not pass Claude's check:\n", "Проверьте сцены, которые не прошли проверку Claude:\n", uz: "Claude tekshiruvidan o'tmagan sahnalarni ko'ring:\n") + list + (note.isEmpty ? "" : "\n" + note)
+            }
+            if await renderQuality(id) == .draft {
+                note = localized("Preview at \(studio.draftResolution). Tap Final render to make it at \(studio.finalResolution).",
+                                 "Черновик \(studio.draftResolution). Нажмите «Финальный рендер», чтобы сделать его в \(studio.finalResolution).",
+                                 uz: "Qoralama \(studio.draftResolution). \(studio.finalResolution) sifatida yaratish uchun «Yakuniy render»ni bosing.") + (note.isEmpty ? "" : "\n" + note)
+            }
             let path = try await renderer.assemble(spec, onProgress: onProgress)
             let output = try await media.registerFile(path: path, kind: .video, mimeType: "video/mp4", name: "\(p.title).mp4", source: .rendered)
             try await update(id) { $0.status = .ready; $0.outputMediaId = output.id; $0.qualityNotes = note }

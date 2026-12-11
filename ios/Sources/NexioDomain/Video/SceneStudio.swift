@@ -15,6 +15,16 @@ public struct VideoScene: Codable, Sendable, Equatable, Identifiable {
     /// The provider's job while the clip is being made. It survives the app being closed, so the next run waits for the same job (already paid
     /// for) instead of starting and paying for a new one.
     public var pendingJob: PendingJob?
+    /// The shot as the director wrote it; nil for a scene the owner typed. The prompt above is built from it with the template.
+    public var shot: Shot?
+    /// What Claude found when it looked at the clip; `.failed` after the retries means the owner should look at it.
+    public var check: ShotCheck?
+    /// How many times the clip was made (the first try and the automatic retries).
+    public var attempts: Int?
+    /// "draft" or "final": the quality the clip was made at.
+    public var quality: String?
+    /// The still generated for this scene and used as the clip's first frame, kept so a final render starts on the same picture.
+    public var openingFrameMediaId: Int64?
 
     public struct PendingJob: Codable, Sendable, Equatable {
         public var jobId: String; public var providerId: Int64; public var modelRowId: Int64; public var expenseId: Int64?; public var label: String
@@ -39,6 +49,14 @@ public struct ClipSpec: Sendable {
     /// The planned length of each clip. A provider makes only some lengths (5 or 10 seconds, for example), so a longer clip is cut to its
     /// plan and the video stays as long as the owner asked. nil keeps every clip whole.
     public var clipSeconds: [Double]?
+    /// Cross-dissolve between clips, seconds; 0 joins them with straight cuts.
+    public var transitionSeconds: Double = 0
+    /// Frame rate of the joined video; nil keeps the first clip's own (Kling makes 24 fps), so frames are never repeated or dropped.
+    public var frameRate: Int?
+    /// Bits per pixel per frame of the phone's encodes; nil keeps the renderer's default.
+    public var bitsPerPixel: Double?
+    /// The music fades in and out over this many seconds and is looped when shorter than the video.
+    public var musicFadeSeconds: Double = 0
     public init(clips: [String], width: Int, height: Int, caption: String, overlays: [TextOverlay], voiceoverPath: String?, musicPath: String?, voiceVolume: Float = 1, musicVolume: Float = 0.25) {
         self.clips = clips; self.width = width; self.height = height; self.caption = caption; self.overlays = overlays
         self.voiceoverPath = voiceoverPath; self.musicPath = musicPath; self.voiceVolume = voiceVolume; self.musicVolume = musicVolume

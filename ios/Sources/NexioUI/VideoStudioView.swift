@@ -134,6 +134,8 @@ struct VideoProjectView: View {
     @State private var cloudKind: CloudStudioKind = .realistic3D
     @State private var cloudLink = ""
     @State private var useClaude = false
+    /// The clips of this video are a cheaper preview until the owner asks for the final render.
+    @State private var renderQuality: RenderQuality = .final
     @State private var cloudReady = false
     @State private var cloudPending = false
 
@@ -189,6 +191,7 @@ struct VideoProjectView: View {
         .task { await refreshRoutes() }
         .task { await refreshCloud() }
         .task { useClaude = ((try? await app.settings.get(SettingKeys.videoUseClaude(projectId))) ?? nil) == "1" }
+        .task { renderQuality = await app.videoPipeline.renderQuality(projectId) }
         .onAppear { Task { hasClonedVoice = !(((try? await app.settings.get(SettingKeys.clonedVoiceId)) ?? "").isEmpty) } }
         .task { for await p in app.video.observe(projectId) { if let p, saveTask == nil { apply(p) } } }
         .task {
@@ -303,15 +306,25 @@ struct VideoProjectView: View {
         Section {
             PresenterRow()
             ProductPhotoRow(projectId: projectId)
-            Toggle(t("Let Claude write the scenes", "Пусть Claude напишет сцены", "Sahnalarni Claude yozsin"), isOn: Binding(get: { useClaude }, set: { v in
+            Toggle(t("Always ask me questions first", "Всегда сначала задавать мне вопросы", "Har doim avval menga savol berilsin"), isOn: Binding(get: { useClaude }, set: { v in
                 useClaude = v; Task { try? await app.settings.set(SettingKeys.videoUseClaude(projectId), v ? "1" : "0") }
             }))
-            Text(t("Off: your text goes to Kling as it is. Claude steps in by itself only when the idea is empty, very short or very long.",
-                   "Выкл.: ваш текст идёт в Kling как есть. Claude подключается сам, только если идея пустая, очень короткая или очень длинная.",
-                   "O'chiq: matningiz Kling'ga o'zgarishsiz boradi. Claude faqat g'oya bo'sh, juda qisqa yoki juda uzun bo'lsa o'zi qo'shiladi.")).font(.caption).foregroundStyle(.secondary)
+            Text(t("Claude always writes the shot list and the Kling prompt of every shot. Off: it asks questions only when the idea is too short or too long.",
+                   "Claude всегда пишет шот-лист и промпт Kling для каждого шота. Выкл.: вопросы задаются, только если идея слишком короткая или слишком длинная.",
+                   "Claude har doim shot-list va har bir shot uchun Kling promptini yozadi. O'chiq: savollar faqat g'oya juda qisqa yoki juda uzun bo'lsa beriladi.")).font(.caption).foregroundStyle(.secondary)
             Button { ask(seconds: max(project.durationSeconds, SceneStudio.totalSeconds(scenes))) { startGenerateVideo() } } label: { Label(t("Generate video", "Создать видео", "Video yaratish"), systemImage: "play.rectangle.fill") }
                 .buttonStyle(.nexioProminent).disabled(working || ideaIsEmpty || videoModels.isEmpty)
             if !project.qualityNotes.isEmpty && project.status == .ready { Text(project.qualityNotes).font(.footnote).foregroundStyle(project.voiceoverMediaId == nil ? Nexio.warning : Color.secondary) }
+            if output != nil && renderQuality == .draft && !scenes.isEmpty {
+                let config = app.videoPipeline.studioConfig
+                Button { ask(seconds: SceneStudio.totalSeconds(scenes)) { startFinalRender() } } label: {
+                    Label(t("Final render (\(config.finalResolution))", "Финальный рендер (\(config.finalResolution))", "Yakuniy render (\(config.finalResolution))"), systemImage: "sparkles.tv")
+                }.buttonStyle(.bordered).disabled(working)
+                Text(t("The preview was made at \(config.draftResolution). The final render makes every shot again at \(config.finalResolution) from the same shot list and first frames; Kling draws each clip anew, so details may differ a little.",
+                       "Превью сделано в \(config.draftResolution). Финальный рендер заново снимает каждый шот в \(config.finalResolution) по тому же шот-листу и с теми же стартовыми кадрами; Kling рисует клип заново, поэтому детали могут немного отличаться.",
+                       "Ko'rib chiqish \(config.draftResolution) sifatida qilingan. Yakuniy render har bir shotni o'sha shot-list va birinchi kadrlar bilan \(config.finalResolution) sifatida qayta oladi; Kling klipni qaytadan chizadi, shuning uchun tafsilotlar biroz farq qilishi mumkin."))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             if ideaIsEmpty && !working { Text(t("Write your idea above first.", "Сначала напишите идею выше.", "Avval yuqoriga g'oyangizni yozing.")).font(.footnote).foregroundStyle(.secondary) }
             if videoModels.isEmpty { Text(Msg.noModelForCapability(Capability.video.label)).font(.footnote).foregroundStyle(Nexio.warning) }
         } header: { Text(t("Video", "Видео", "Video")) } footer: {
@@ -391,6 +404,23 @@ struct VideoProjectView: View {
             }
             if !questions.isEmpty { message = nil }
             stage = nil; work = nil
+            renderQuality = await pipeline.renderQuality(id)
+            await reloadTexts()
+            await refreshOutput()
+        }
+    }
+
+    /// Makes every shot again at the final quality, then joins them.
+    private func startFinalRender() {
+        let pipeline = app.videoPipeline, id = projectId
+        work = Task {
+            await saveNow()
+            await run {
+                defer { Task { @MainActor in scenes = (try? await pipeline.scenes(id)) ?? scenes } }
+                try await pipeline.renderFinal(id, onStage: { s in Task { @MainActor in stage = s } }, onProgress: { p in Task { @MainActor in progress = p } })
+            }
+            stage = nil; work = nil
+            renderQuality = await pipeline.renderQuality(id)
             await reloadTexts()
             await refreshOutput()
         }
@@ -417,6 +447,15 @@ struct VideoProjectView: View {
                         Text(t("\(scene.seconds) s", "\(scene.seconds) с", "\(scene.seconds) s")).font(.subheadline)
                     }
                     if let clipId = scene.clipMediaId {
+                        if let check = scene.check {
+                            switch check.verdict {
+                            case .passed: Chip(text: t("Checked by Claude", "Проверено Claude", "Claude tekshirdi"), color: Nexio.success)
+                            case .failed:
+                                Chip(text: t("Did not pass the check: look at it", "Не прошла проверку: посмотрите", "Tekshiruvdan o'tmadi: ko'rib chiqing"), color: Nexio.danger)
+                                if !check.issues.isEmpty { Text(check.issues.joined(separator: "\n")).font(.footnote).foregroundStyle(Nexio.danger) }
+                            case .notChecked: Chip(text: t("Not checked", "Не проверено", "Tekshirilmagan"), color: .secondary)
+                            }
+                        }
                         AdaptiveStack {
                             Chip(text: t("Clip ready", "Клип готов", "Klip tayyor"), color: Nexio.success)
                             if let who = scene.generatedWith { Text(who).font(.caption).foregroundStyle(.secondary) }
@@ -435,7 +474,8 @@ struct VideoProjectView: View {
             .onMove { from, to in scenes.move(fromOffsets: from, toOffset: to) }
             .onDelete { scenes.remove(atOffsets: $0) }
             Button { scenes.append(VideoScene(prompt: "", seconds: 5)) } label: { Label(t("Add a scene", "Добавить сцену", "Sahna qo'shish"), systemImage: "plus") }.disabled(scenes.count >= VideoScene.maxScenes)
-            Button { ask { Task { await run { try await app.videoPipeline.planScenes(projectId); scenes = try await app.videoPipeline.scenes(projectId) }; await reloadTexts() } } } label: { Label(t("Split my script into scenes with AI", "Разбить мой сценарий на сцены с ИИ", "Ssenariyimni AI bilan sahnalarga bo'lish"), systemImage: "sparkles") }
+            NavigationLink { RenderLogView(projectId: projectId) } label: { Label(t("Render log", "Журнал рендера", "Render jurnali"), systemImage: "doc.text.magnifyingglass") }
+            Button { ask { Task { await run { try await app.videoPipeline.planScenes(projectId); scenes = try await app.videoPipeline.scenes(projectId) }; await reloadTexts() } } } label: { Label(t("Write the shot list with Claude", "Написать шот-лист с Claude", "Claude bilan shot-list yozish"), systemImage: "sparkles") }
                 .disabled(working || (project.script.isEmpty && project.storyboard.isEmpty && project.objective.isEmpty))
             let ready = scenes.filter { $0.clipMediaId != nil }.count
             if ready > 0 {
@@ -1042,5 +1082,25 @@ struct ClarifySheet: View {
         }
         dismiss()
         onDone(lines.joined(separator: "\n"))
+    }
+}
+
+/// Everything sent to Kling for one video: product ID, reference files, the prompt of every shot, the Kling settings and Claude's check.
+struct RenderLogView: View {
+    @EnvironmentObject private var app: AppContainer
+    let projectId: Int64
+    @State private var text = ""
+
+    var body: some View {
+        ScrollView {
+            Text(text.isEmpty ? t("Nothing has been sent to Kling for this video yet.", "Для этого видео в Kling ещё ничего не отправлялось.", "Bu video uchun Kling'ga hali hech narsa yuborilmagan.") : text)
+                .font(.system(.footnote, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding()
+        }
+        .navigationTitle(t("Render log", "Журнал рендера", "Render jurnali")).navigationBarTitleDisplayMode(.inline)
+        .toolbar { if !text.isEmpty { ShareLink(item: text) } }
+        .task {
+            let log = await app.videoPipeline.renderLog(projectId)
+            text = log.entries.isEmpty && log.shotList == nil ? "" : log.pretty()
+        }
     }
 }

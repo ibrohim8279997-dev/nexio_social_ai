@@ -34,9 +34,10 @@ public final class AiGateway: Sendable {
         self.expenses = expenses; self.activity = activity; self.clock = clock; self.retryDelayMillis = retryDelayMillis
     }
 
-    public func complete(role: AgentRole, system: String, messages: [ChatMessage], capability: Capability = .text, tools: [ToolSpec] = []) async throws -> GatewayCompletion {
+    /// `only` pins the provider, for the work that must be done by Claude (the shot list, the check of the clips).
+    public func complete(role: AgentRole, system: String, messages: [ChatMessage], capability: Capability = .text, tools: [ToolSpec] = [], only: ProviderType? = nil) async throws -> GatewayCompletion {
         let agent = try await agents.agent(role)
-        return try await withRoutes(agent, capability) { route in
+        return try await withRoutes(agent, capability, only: only) { route in
             let request = CompletionRequest(model: route.model.modelId, system: system, messages: messages, temperature: agent.temperature, maxTokens: agent.maxTokens, tools: tools)
             let result = try await route.client.complete(request)
             let usage: Usage
@@ -61,11 +62,13 @@ public final class AiGateway: Sendable {
         }
     }
 
-    public func startVideo(role: AgentRole, prompt: String, aspectWidth: Int, aspectHeight: Int, seconds: Int, reference: ImageInput?, references: [VideoReference] = []) async throws -> VideoJob {
+    public func startVideo(role: AgentRole, prompt: String, aspectWidth: Int, aspectHeight: Int, seconds: Int, reference: ImageInput?, references: [VideoReference] = [],
+                           elements: [VideoElement] = [], options: VideoRenderOptions = VideoRenderOptions()) async throws -> VideoJob {
         let agent = try await agents.agent(role)
         // Video is made by Kling alone; no other provider is asked, whatever its models claim to do.
         return try await withRoutes(agent, .video, only: .kling) { route in
-            let id = try await route.client.startVideo(VideoRequest(model: route.model.modelId, prompt: prompt, aspectWidth: aspectWidth, aspectHeight: aspectHeight, durationSeconds: seconds, referenceImage: reference, references: references))
+            let id = try await route.client.startVideo(VideoRequest(model: route.model.modelId, prompt: prompt, aspectWidth: aspectWidth, aspectHeight: aspectHeight, durationSeconds: seconds,
+                                                                    referenceImage: reference, references: references, elements: elements, options: options))
             // The provider may bill from here on, so the estimate goes into the ledger now, not at delivery.
             let cost = CostCalculator.units(route.model.pricePerVideoSecond, units: Double(seconds), exact: false)
             let expenseId = try await self.record(route, role, .video, cost, videos: 1, videoSeconds: Double(seconds))
@@ -93,6 +96,44 @@ public final class AiGateway: Sendable {
         case .running: break
         }
         return state
+    }
+
+    // MARK: Kling Elements and scene frames
+
+    /// The Kling client of the video agent's route, for the work that is not a clip. Elements and frames are tied to the account, so they
+    /// are made with the same provider (and key) that makes the clips.
+    private func klingStudio<T>(_ role: AgentRole, _ call: @Sendable (KlingStudioClient, AIProvider, AIModel) async throws -> T) async throws -> T {
+        let agent = try await agents.agent(role)
+        return try await withRoutes(agent, .video, only: .kling) { route in
+            guard let client = route.client as? KlingStudioClient else { throw AiException.unsupported(.video) }
+            return try await call(client, route.provider, route.model)
+        }
+    }
+
+    /// Starts building a Kling Element from photos. Returns the provider's task id; poll it with `pollElement`.
+    public func createElement(role: AgentRole, _ request: ElementRequest) async throws -> String {
+        try await klingStudio(role) { client, _, _ in try await client.createElement(request) }
+    }
+
+    public func pollElement(role: AgentRole, taskId: String) async throws -> ElementJobState {
+        try await klingStudio(role) { client, _, _ in try await client.pollElement(taskId) }
+    }
+
+    /// Starts a still of the scene, used as its first frame. `model` is the image model (Kling Image 3.0); the price of the video model's
+    /// image, when set, is written to the ledger.
+    public func startSceneFrame(role: AgentRole, model: String, prompt: String, aspectWidth: Int, aspectHeight: Int, elements: [VideoElement], resolution: String) async throws -> VideoJob {
+        try await klingStudio(role) { client, provider, aiModel in
+            let id = try await client.startSceneFrame(SceneFrameRequest(model: model, prompt: prompt, aspectWidth: aspectWidth, aspectHeight: aspectHeight, elements: elements, resolution: resolution))
+            let route = Route(provider: provider, model: aiModel, client: client)
+            let expenseId = try await self.record(route, role, .image, CostCalculator.units(aiModel.pricePerImage, units: 1, exact: false), images: 1)
+            return VideoJob(jobId: id, providerId: provider.id, modelRowId: aiModel.id, expenseId: expenseId, label: "\(provider.name) / \(model)")
+        }
+    }
+
+    public func pollSceneFrame(role: AgentRole, job: VideoJob) async throws -> ImageJobState {
+        guard let provider = try await providers.provider(job.providerId) else { throw AiException(.notConfigured, Msg.videoProviderRemoved()) }
+        guard let client = try await clientFor(provider) as? KlingStudioClient else { throw AiException.unsupported(.video) }
+        return try await client.pollSceneFrame(job.jobId)
     }
 
     /// `only` pins the provider: a cloned voice id means nothing to any other provider, so it must never be sent to one.

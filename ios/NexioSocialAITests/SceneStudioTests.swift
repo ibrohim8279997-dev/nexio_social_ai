@@ -58,6 +58,7 @@ private final class ClipClient: AiClient, @unchecked Sendable {
     var textDown = false
     var plannerCalls = 0
     var systems: [String] = []
+    var userTexts: [String] = []
     var referenceIds: [[String]] = []
     init(clip: Data) { self.clip = clip }
     var asked: [String] { lock.withLock { prompts } }
@@ -69,7 +70,7 @@ private final class ClipClient: AiClient, @unchecked Sendable {
             lock.withLock { looks += 1 }
             return Completion(text: "A slim fitness band, 2 cm wide. It is not a square smartwatch.", usage: Usage(inputTokens: 5, outputTokens: 5, exact: true))
         }
-        lock.withLock { systems.append(request.system); plannerCalls += 1 }
+        lock.withLock { systems.append(request.system); userTexts.append(request.messages.map(\.text).joined(separator: "\n")); plannerCalls += 1 }
         if textDown { throw AiException(.server, "Claude is down") }
         return Completion(text: plan, usage: Usage(inputTokens: 5, outputTokens: 5, exact: true))
     }
@@ -85,7 +86,7 @@ private final class ClipClient: AiClient, @unchecked Sendable {
     private struct Env {
         let rig: Rig, media: LocalMediaRepository, videos: SqlVideoRepository, pipeline: VideoPipeline, client: ClipClient, settings: SqlSettingsRepository
 
-        init(failVideo: Bool = false) async throws {
+        init(failVideo: Bool = false, studio: KlingStudioConfig? = nil) async throws {
             rig = try Rig()
             media = try LocalMediaRepository(rig.db, root: try tempDirectory().appendingPathComponent("media"))
             videos = SqlVideoRepository(rig.db); settings = SqlSettingsRepository(rig.db)
@@ -104,8 +105,11 @@ private final class ClipClient: AiClient, @unchecked Sendable {
             _ = try await rig.providers.saveModel(m)
             rig.factory.set(client, for: pid)
             let engine = AgentEngine(gateway: rig.gateway, agents: rig.agents, brand: SqlBrandRepository(rig.db), settings: settings, activity: rig.activity)
+            // No Kling Elements here: the test provider has no Element API, so references go as refer_image.
+            var config = studio ?? KlingStudioConfig()
+            if studio == nil { config.useElements = false }
             pipeline = VideoPipeline(engine: engine, gateway: rig.gateway, videos: videos, media: media, renderer: AVFoundationVideoRenderer(), settings: settings,
-                                     activity: rig.activity, loadForAnalysis: { _ in ImageInput(mimeType: "image/jpeg", bytes: Data()) }, pollMillis: 1)
+                                     activity: rig.activity, studio: config, loadForAnalysis: { _ in ImageInput(mimeType: "image/jpeg", bytes: Data()) }, pollMillis: 1)
         }
 
         func project() async throws -> Int64 {
@@ -143,43 +147,85 @@ private final class ClipClient: AiClient, @unchecked Sendable {
         #expect(after[1].clipMediaId == nil)                                       // the other scene was not touched or generated
         let file = try #require(try await env.media.byId(clipId))
         #expect(file.kind == .video && file.source == .sceneClip)                  // a part of a video, kept out of the Media Library list
-        #expect(env.client.asked == ["Latte pour, close up"])                      // the scene's own prompt, nothing else
+        #expect(env.client.asked.count == 1)
+        let sent = try #require(env.client.asked.first)
+        #expect(sent.hasPrefix("the scene. Latte pour, close up.") && sent.contains("Avoid: deformed product"))   // the scene through the template
     }
 
-    @Test func theOwnersTextGoesToKlingAsItIsWhenClaudeIsNotNeeded() async throws {
+    @Test func claudeWritesTheShotListEvenForAClearIdea() async throws {
         let env = try await Env()
         var p = VideoProject(title: "Direct", mode: .fullAi, createdAt: 1, updatedAt: 1)
         p.objective = String(repeating: "A slim fitness band on a wrist in a bright gym, close-up, slow camera move. ", count: 2); p.durationSeconds = 12; p.shortSidePx = 144; p.status = .approved
         let id = try await env.videos.save(p)
         #expect(try await env.pipeline.clarify(id).isEmpty)                                        // clear enough: no questions
         try await env.pipeline.generateVideo(id)
-        #expect(env.client.asked.count == 2 && env.client.asked.allSatisfy { $0.contains("A slim fitness band on a wrist") })
+        #expect(env.client.plannerCalls == 1)                                                     // the shot list was written
+        #expect(env.client.asked.count == 2 && env.client.asked[0].contains("Latte pour, close up"))
     }
 
-    @Test func aShortIdeaOrTheSwitchAsksClaudeAndWhenClaudeIsDownKlingGetsTheIdea() async throws {
+    @Test func whenClaudeIsDownNothingGoesToKlingUnlessTheRawIdeaIsAllowed() async throws {
         #expect(SceneStudio.PromptPolicy.needsClaude(idea: "coffee", useClaude: false))
         #expect(SceneStudio.PromptPolicy.needsClaude(idea: String(repeating: "x", count: 200), useClaude: true))
         #expect(!SceneStudio.PromptPolicy.needsClaude(idea: String(repeating: "x", count: 200), useClaude: false))
-        #expect(SceneStudio.PromptPolicy.needsClaude(idea: String(repeating: "x", count: 900), useClaude: false))
         let env = try await Env()
         env.client.textDown = true
-        let id = try await env.project()                                                           // a short idea, so Claude is asked first
-        try await env.pipeline.generateVideo(id)
-        #expect(!env.client.asked.isEmpty && env.client.asked.allSatisfy { $0.contains("Cosy autumn coffee") })
+        let id = try await env.project()
+        await #expect(throws: AiException.self) { try await env.pipeline.generateVideo(id) }
+        #expect(env.client.asked.isEmpty)                                                          // no raw idea was sent
+
+        var allowed = KlingStudioConfig(); allowed.useElements = false; allowed.allowRawIdeaFallback = true
+        let open = try await Env(studio: allowed)
+        open.client.textDown = true
+        let other = try await open.project()
+        try await open.pipeline.generateVideo(other)
+        #expect(!open.client.asked.isEmpty && open.client.asked.allSatisfy { $0.contains("Cosy autumn coffee") })
     }
 
-    @Test func theProductIsDescribedFromItsPhotoOnceAndKeptInEveryScene() async throws {
+    /// A warehouse product with `photos` real photos, chosen for the video by its ID.
+    private func product(_ env: Env, project id: Int64, photos: Int) async throws -> Product {
+        var product = Product(name: "Band 11", details: "Slim fitness band")
+        for i in 0..<photos {
+            let photo = try await env.media.store(bytes: Data([1, 2, UInt8(i)]), kind: .image, mimeType: "image/jpeg", name: "band\(i).jpg", source: .uploaded)
+            product.addPhoto(photo.id)
+        }
+        try await env.settings.set(AutopilotKeys.products, VideoTimeline.encode([product]))
+        try await env.settings.set(SettingKeys.videoProductId(id), product.id.uuidString)
+        return product
+    }
+
+    @Test func theProductTravelsByItsIdAndItsPhotosAreItsReferenceInEveryScene() async throws {
         let env = try await Env()
         let id = try await env.project()
-        let photo = try await env.media.store(bytes: Data([1, 2, 3]), kind: .image, mimeType: "image/jpeg", name: "band.jpg", source: .uploaded)
-        try await env.settings.set(SettingKeys.videoProductMedia(id), String(photo.id))
+        let product = try await product(env, project: id, photos: 2)
         let scenes = try await env.pipeline.planScenes(id)
-        #expect(env.client.systems.last?.contains("A slim fitness band, 2 cm wide.") == true)    // the screenwriter knows the real shape
+        #expect(env.client.userTexts.last?.contains("A slim fitness band, 2 cm wide.") == true)  // the director knows the real shape
+        #expect(env.client.userTexts.last?.contains(product.id.uuidString) == true)              // and the product's ID
         try await env.pipeline.generateScene(id, sceneId: scenes[0].id)
         try await env.pipeline.generateScene(id, sceneId: scenes[1].id)
-        #expect(env.client.asked.allSatisfy { $0.contains("It is not a square smartwatch.") })
-        #expect(env.client.referenceIds == [["product"], ["product"]])                             // the photo goes with every scene, not only the last
+        #expect(env.client.asked.allSatisfy { $0.contains("It is not a square smartwatch.") && $0.contains("@product") })
+        #expect(env.client.referenceIds == [["product", "view2"], ["product", "view2"]])         // both real photos, in every scene
         #expect(env.client.looks == 1)                                                             // described once, then reused
+        let log = await env.pipeline.renderLog(id)
+        #expect(log.entries.count == 2 && log.entries.allSatisfy { $0.productId == product.id.uuidString && $0.references.count == 2 })
+    }
+
+    @Test func aWrongOrMissingProductStopsBeforeKlingIsPaid() async throws {
+        let env = try await Env()
+        let id = try await env.project()
+        let scenes = try await env.pipeline.planScenes(id)
+        // One photo only: too few.
+        _ = try await product(env, project: id, photos: 1)
+        await #expect(throws: AiException.self) { try await env.pipeline.planScenes(id) }
+        await #expect(throws: AiException.self) { try await env.pipeline.generateScene(id, sceneId: scenes[0].id) }
+        // A photo that belongs to no warehouse product.
+        try await env.settings.set(SettingKeys.videoProductId(id), "")
+        let stray = try await env.media.store(bytes: Data([9, 9]), kind: .image, mimeType: "image/jpeg", name: "x.jpg", source: .uploaded)
+        try await env.settings.set(SettingKeys.videoProductMedia(id), String(stray.id))
+        await #expect(throws: AiException.self) { try await env.pipeline.generateScene(id, sceneId: scenes[0].id) }
+        // An ID that is not in the warehouse.
+        try await env.settings.set(SettingKeys.videoProductId(id), UUID().uuidString)
+        await #expect(throws: AiException.self) { try await env.pipeline.generateScene(id, sceneId: scenes[0].id) }
+        #expect(env.client.asked.isEmpty)
     }
 
     @Test func aFailedSceneRecordsWhyAndCanBeRetried() async throws {

@@ -119,7 +119,8 @@ struct ProductImageSearchSheet: View {
     }
 }
 
-/// The product photo of one video: it starts the closing scene, where the product is shown. Chosen from the Photos library.
+/// The product of one video, chosen from the warehouse. It travels through the pipeline by its ID; its 2 to 4 photos are its reference in
+/// every shot that shows it, never a frame of the video.
 struct ProductPhotoRow: View {
     @EnvironmentObject private var app: AppContainer
     let projectId: Int64
@@ -142,7 +143,7 @@ struct ProductPhotoRow: View {
             }
             Spacer()
             NavigationLink { ProductPickerList(projectId: projectId) { file = $0 } } label: { Text(file == nil ? t("Choose", "Выбрать", "Tanlash") : t("Change", "Сменить", "Almashtirish")) }
-            if file != nil { Button(role: .destructive) { Task { try? await app.settings.set(SettingKeys.videoProductMedia(projectId), ""); file = nil } } label: { Image(systemName: "xmark.circle") }.accessibilityLabel(t("Remove", "Убрать", "Olib tashlash")) }
+            if file != nil { Button(role: .destructive) { Task { try? await app.settings.set(SettingKeys.videoProductMedia(projectId), ""); try? await app.settings.set(SettingKeys.videoProductId(projectId), ""); file = nil } } label: { Image(systemName: "xmark.circle") }.accessibilityLabel(t("Remove", "Убрать", "Olib tashlash")) }
         }
         .task {
             if let raw = try? await app.settings.get(SettingKeys.videoProductMedia(projectId)), let id = Int64(raw) { file = try? await app.media.byId(id) } else { file = nil }
@@ -166,10 +167,17 @@ struct ProductPickerList: View {
                 Button {
                     Task {
                         guard let id = p.photoMediaId, let file = try? await app.media.byId(id) else { return }
+                        try? await app.settings.set(SettingKeys.videoProductId(projectId), p.id.uuidString)
                         try? await app.settings.set(SettingKeys.videoProductMedia(projectId), String(id))
                         onPicked(file); dismiss()
                     }
-                } label: { Text(p.name.isEmpty ? t("Product", "Товар", "Tovar") : p.name) }
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(p.name.isEmpty ? t("Product", "Товар", "Tovar") : p.name)
+                        Text(t("\(p.allPhotoIds.count) photo(s)", "Фото: \(p.allPhotoIds.count)", "Rasmlar: \(p.allPhotoIds.count)")).font(.caption)
+                            .foregroundStyle(p.allPhotoIds.count < 2 ? Nexio.warning : Color.secondary)
+                    }
+                }
             }
         }
         .navigationTitle(t("Product photo", "Фото товара", "Tovar rasmi"))

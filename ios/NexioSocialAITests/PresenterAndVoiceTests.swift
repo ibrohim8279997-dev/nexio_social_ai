@@ -54,18 +54,58 @@ final class RecordingProtocol: URLProtocol, @unchecked Sendable {
         #expect(contents.contains { $0["type"] as? String == "first_frame" } && contents.contains { $0["type"] as? String == "refer_image" })
     }
 
-    @Test func anOlderModelNeverGetsTheFacePhotoAsAFrame() async throws {
-        for model in ["kling-3.0", "kling-v2-master"] {
-            RecordingProtocol.seen = []
-            await #expect { try await kling(model: model, references: [face]) } throws: { ($0 as? AiException)?.error == .invalidRequest }
-            #expect(RecordingProtocol.seen.isEmpty)                                                 // nothing was sent, so the photo is not in any video
-        }
+    @Test func kling3SendsTheFaceToItsOmniModelAsAReferenceNeverAsAFrame() async throws {
+        let sent = try await kling(model: "kling-3.0", references: [face])
+        #expect(sent.url.hasSuffix("/omni-video/kling-3.0-omni"))
+        let contents = try #require(sent.body["contents"] as? [[String: Any]])
+        #expect(contents.contains { $0["type"] as? String == "refer_image" && $0["id"] as? String == "presenter" })
+        #expect(!contents.contains { $0["type"] as? String == "first_frame" })
+        let settings = try #require(sent.body["settings"] as? [String: Any])
+        #expect(settings["multi_shot"] as? Bool == false)                                       // one shot per clip
+        #expect(settings["audio"] as? String == "off" && settings["aspect_ratio"] as? String == "9:16")
+        // Plain Base64, as Kling asks, never a data: URL.
+        #expect(contents.compactMap { $0["url"] as? String }.allSatisfy { !$0.hasPrefix("data:") })
     }
 
-    @Test func aProductOnlyReferenceIsLeftOutOnAnOlderModel() async throws {
-        let product = VideoReference(id: "product", role: "the product", image: ImageInput(mimeType: "image/jpeg", bytes: Data([4])))
-        let sent = try await kling(model: "kling-3.0", references: [product])
-        #expect(sent.url.hasSuffix("/text-to-video/kling-3.0"))
+    @Test func theLegacyKeyPairNeverGetsTheFacePhotoAsAFrame() async throws {
+        RecordingProtocol.seen = []
+        await #expect { try await kling(model: "kling-v2-master", references: [face]) } throws: { ($0 as? AiException)?.error == .invalidRequest }
+        #expect(RecordingProtocol.seen.isEmpty)                                                     // nothing was sent, so the photo is not in any video
+    }
+
+    @Test func elementsAndTheRenderOptionsGoToTheOmniEndpoint() throws {
+        var r = VideoRequest(model: "kling-3.0", prompt: "@presenter fastens @product", aspectWidth: 9, aspectHeight: 16, durationSeconds: 7,
+                             referenceImage: ImageInput(mimeType: "image/png", bytes: Data([7])),
+                             elements: [VideoElement(id: "presenter", elementId: "111"), VideoElement(id: "product", elementId: "222")])
+        r.options = VideoRenderOptions(resolution: "1080p", audio: "off", multiShot: false, omniModel: "kling-3.0-omni")
+        let (path, body) = try KlingClient.v4Body(r)
+        #expect(path == "/omni-video/kling-3.0-omni")
+        let contents = try #require(body["contents"] as? [[String: Any]])
+        #expect(contents.filter { $0["type"] as? String == "element" }.compactMap { $0["element_id"] as? String } == ["111", "222"])
+        #expect(contents.first?["text"] as? String == "@presenter fastens @product")             // named in the prompt, nothing appended
+        let settings = try #require(body["settings"] as? [String: Any])
+        #expect(settings["resolution"] as? String == "1080p" && settings["duration"] as? Int == 7)
+        #expect(settings["aspect_ratio"] == nil)                                                  // the shape comes from the first frame
+    }
+
+    @Test func aPlainKling3ShotIsTextToVideoWithItsPromptField() throws {
+        let (path, body) = try KlingClient.v4Body(VideoRequest(model: "kling-3.0", prompt: "A wrist, macro", aspectWidth: 9, aspectHeight: 16, durationSeconds: 20))
+        #expect(path == "/text-to-video/kling-3.0" && body["prompt"] as? String == "A wrist, macro")
+        #expect((body["settings"] as? [String: Any])?["duration"] as? Int == 15)                 // Kling 3.0 makes at most 15 seconds
+    }
+
+    @Test func anElementIsBuiltFromAFrontalPhotoAndOthersAndAStillUsesElementsOnly() throws {
+        let img = ImageInput(mimeType: "image/jpeg", bytes: Data([1]))
+        let body = KlingClient.elementBody(ElementRequest(name: "A very long product name here", description: "d", frontal: img, others: [img, img, img, img], tag: "o_104"))
+        #expect((body["element_name"] as? String)?.count == 20 && body["reference_type"] as? String == "image_refer")
+        let list = try #require(body["element_image_list"] as? [String: Any])
+        #expect(list["frontal_image"] as? String == Data([1]).base64EncodedString() && (list["refer_images"] as? [[String: Any]])?.count == 3)
+        let (path, still) = try KlingClient.sceneFrameBody(SceneFrameRequest(model: "kling-3.0", prompt: "p", aspectWidth: 9, aspectHeight: 16,
+                                                                             elements: [VideoElement(id: "presenter", elementId: "9")], resolution: "2k"))
+        #expect(path == "/image-generation/kling-3.0")
+        let contents = try #require(still["contents"] as? [[String: Any]])
+        #expect(!contents.contains { $0["type"] as? String == "refer_image" })                   // the photo itself never goes in
+        #expect((still["settings"] as? [String: Any])?["aspect_ratio"] as? String == "9:16")
     }
 
     @Test func klingsRefusalsAndLimitsBecomeClearSentences() {

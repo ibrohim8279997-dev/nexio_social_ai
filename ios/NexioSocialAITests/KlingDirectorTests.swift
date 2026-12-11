@@ -1,0 +1,61 @@
+import Testing
+import Foundation
+import NexioDomain
+
+/// The Kling studio's pure logic: the config file, the prompt template and Claude's shot list. No network, no video.
+struct KlingDirectorTests {
+    @Test func theConfigFileKeepsDefaultsForMissingKeysAndBringsBadValuesIntoRange() {
+        let json = Data(#"{"finalResolution":"4k","qcMaxRetries":40,"minProductPhotos":0,"shotMaxSeconds":2}"#.utf8)
+        let c = KlingStudioConfig.load(json: json, template: "# a comment\n{subject} does {action}. Avoid: {negative}.")
+        #expect(c.finalResolution == "4k" && c.draftResolution == "720p")
+        #expect(c.qcMaxRetries == 5 && c.minProductPhotos == 1 && c.shotMaxSeconds >= c.shotMinSeconds)
+        #expect(c.promptTemplate == "{subject} does {action}. Avoid: {negative}.")
+        #expect(c.resolution(.draft) == "720p" && c.resolution(.final) == "4k")
+        #expect(KlingStudioConfig.load(json: Data("not json".utf8), template: nil).finalResolution == "1080p")
+    }
+
+    @Test func aProductShotIsWrittenFromTheTemplateWithItsReferenceAndTheCameraMoving() {
+        let config = KlingStudioConfig()
+        let shot = Shot(seconds: 6, uses: ["product"], subject: "", action: "rests on wet black stone", negative: "fingerprints, flicker")
+        let text = KlingPrompt.render(shot, config: config, productName: "Band 11", productLook: "A slim band, 2 cm wide.")
+        #expect(text.hasPrefix("@product (@product is the Band 11). rests on wet black stone."))
+        #expect(text.contains("Camera: slow orbit around the subject, 100mm macro lens."))              // the camera moves, not the product
+        #expect(text.contains(config.productMotionRule) && text.contains(config.style))
+        #expect(text.contains("Avoid: fingerprints, flicker, deformed product"))                         // own negatives first, each once
+        #expect(text.components(separatedBy: "flicker").count == 2)
+        #expect(text.hasSuffix("@product exactly: A slim band, 2 cm wide.") && text.count <= 2500)
+    }
+
+    @Test func aShotListForAnotherProductIsRefused() {
+        let list = #"{"style_bible":"warm","shots":[{"seconds":6,"uses":["product"],"product_id":"OTHER","subject":"@product","action":"turns"}]}"#
+        #expect(throws: AiException.self) {
+            _ = try KlingDirector.parse(list, totalSeconds: 12, config: KlingStudioConfig(), productId: "P-1", productName: "Band", productLook: nil)
+        }
+    }
+
+    @Test func theShotListIsReadAndItsLengthsFitTheVideo() throws {
+        let list = #"""
+        Sure: {"style_bible":"warm amber","voiceover":"Hi","caption":"New","shots":[
+          {"seconds":3,"uses":["presenter"],"subject":"@presenter","action":"smiles","continues_previous":true},
+          {"seconds":30,"uses":["product"],"product_id":"p-1","subject":"@product","action":"on stone","camera":"push-in","lens":"macro"}]}
+        """#
+        let plan = try #require(try KlingDirector.parse(list, totalSeconds: 15, config: KlingStudioConfig(), productId: "P-1", productName: "Band", productLook: nil))
+        #expect(plan.scenes.map(\.seconds).reduce(0, +) == 15 && plan.scenes.allSatisfy { (5...10).contains($0.seconds) })
+        #expect(plan.scenes[0].shot?.continuesPrevious == false)                                   // the first shot never chains
+        #expect(plan.scenes[1].shot?.productId == "P-1" && plan.styleBible == "warm amber")
+        // No product chosen: a product shot loses its reference instead of inventing one.
+        let none = try #require(try KlingDirector.parse(list, totalSeconds: 15, config: KlingStudioConfig(), productId: nil, productName: nil, productLook: nil))
+        #expect(none.scenes[1].shot?.hasProduct == false && !none.scenes[1].prompt.contains("@product"))
+    }
+
+    @Test func aCheckIsReadAndAnUnreadableOneNeverFailsAClip() {
+        #expect(KlingDirector.parseCheck(#"{"pass":false,"issues":["logo warped"]}"#) == ShotCheck(verdict: .failed, issues: ["logo warped"]))
+        #expect(KlingDirector.parseCheck("I think it is fine") == nil)
+    }
+
+    @Test func aProductKeepsUpToFourPhotosEachOnce() {
+        var p = Product(name: "Band")
+        for id in [5, 6, 5, 7, 8, 9] as [Int64] { p.addPhoto(id) }
+        #expect(p.allPhotoIds == [5, 6, 7, 8] && p.photoMediaId == 5)
+    }
+}

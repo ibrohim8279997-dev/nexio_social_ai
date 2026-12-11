@@ -1,0 +1,10 @@
+# Template of every Kling shot prompt. Lines starting with # are comments and are not sent.
+# Placeholders, filled from Claude's shot list:
+#   {subject}      who/what is in the shot, with @presenter / @product (the Kling Elements built from the real photos)
+#   {action}       what happens
+#   {camera} {lens}  camera move and lens (24/35/50/85mm, 100mm macro)
+#   {light} {environment} {grade} {mood}
+#   {product_rule} empty unless the shot shows the product: the product stays still, only the camera moves
+#   {style} {negative}  from KlingConfig.json (the shot's own negatives come first)
+# Kling 3.0 has no separate negative-prompt field: "Avoid: ..." inside the prompt is how its documentation says to pass negatives.
+{subject}. {action}. Camera: {camera}, {lens}. Light: {light}. Setting: {environment}. Colour grade: {grade}, mood: {mood}. {product_rule} Style: {style}. Avoid: {negative}.

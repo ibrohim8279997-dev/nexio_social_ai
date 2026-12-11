@@ -91,6 +91,7 @@ public final class AppContainer: ObservableObject {
         cloudStudio = studio
         videoPipeline = VideoPipeline(engine: engine, gateway: gateway, videos: video, media: media, renderer: AVFoundationVideoRenderer(),
                                       settings: settings, activity: activity, localSpeech: SystemSpeechSynthesizer(), lastFrame: { await ImageForAnalysis.lastFrame(ofVideoAt: $0, cutAt: $1) }, cloud: studio,
+                                      studio: Self.klingStudioConfig(), tools: KlingMediaTools(),
                                       loadForAnalysis: { try ImageForAnalysis.load($0) })
         let host = S3MediaHost(settings: settings, credentials: credentials)
         mediaHost = host
@@ -184,6 +185,14 @@ extension ImageForAnalysis {
 }
 
 extension AppContainer {
+    /// How Kling videos are made: KlingConfig.json and KlingPromptTemplate.txt in the app's resources (edit them and rebuild). Missing or
+    /// broken files keep the defaults written in KlingStudioConfig.
+    static func klingStudioConfig() -> KlingStudioConfig {
+        let json = Bundle.module.url(forResource: "KlingConfig", withExtension: "json").flatMap { try? Data(contentsOf: $0) }
+        let template = Bundle.module.url(forResource: "KlingPromptTemplate", withExtension: "txt").flatMap { try? String(contentsOf: $0, encoding: .utf8) }
+        return KlingStudioConfig.load(json: json, template: template)
+    }
+
     /// The brand's face ships with the app: on the first launch it is put into the Media Library once and becomes the video face, unless the
     /// owner already chose one. Deleting it from the library later does not bring it back.
     fileprivate static func seedBrandFace(settings: SqlSettingsRepository, media: LocalMediaRepository) async {
@@ -228,5 +237,82 @@ extension LocalMediaRepository {
         var count = 0
         for await all in observeAll() { count = all.filter { $0.kind == .image }.count; break }
         return count
+    }
+}
+
+/// The picture work of the Kling studio, done with UIKit and AVFoundation on this phone.
+struct KlingMediaTools: VideoMediaTools {
+    /// Kling takes references from 300 px and between 1:2.5 and 2.5:1; Claude reads pictures best up to about 1568 px.
+    static let maxSide: CGFloat = 1536, minSide: CGFloat = 512
+
+    func frames(ofVideoAt path: String, count: Int, upTo seconds: Double) async -> [ImageInput] {
+        let asset = AVURLAsset(url: URL(fileURLWithPath: path))
+        guard let duration = try? await asset.load(.duration), duration.seconds > 0.2 else { return [] }
+        let length = seconds > 0.2 ? min(duration.seconds, seconds) : duration.seconds
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 768, height: 768)
+        generator.requestedTimeToleranceBefore = .zero; generator.requestedTimeToleranceAfter = .zero
+        var out: [ImageInput] = []
+        let n = max(count, 1)
+        for i in 0..<n {
+            // Spread from just after the start to just before the end: the first and the last frame are where problems show most.
+            let t = n == 1 ? length / 2 : 0.15 + (length - 0.3) * Double(i) / Double(n - 1)
+            if let cg = try? await generator.image(at: CMTime(seconds: max(t, 0), preferredTimescale: 600)).image,
+               let data = UIImage(cgImage: cg).jpegData(compressionQuality: 0.8) {
+                out.append(ImageInput(mimeType: "image/jpeg", bytes: data))
+            }
+        }
+        return out
+    }
+
+    func personReferences(at path: String) throws -> [ImageInput] {
+        guard let image = UIImage(contentsOfFile: path), let cg = image.cgImage else { throw AiException(.invalidRequest, Msg.photoUnreadable()) }
+        let w = CGFloat(cg.width), h = CGFloat(cg.height)
+        // A full-length figure gets a head-and-shoulders crop from its top; a portrait gets its upper part. The crop is the frontal photo.
+        let cropHeight = w / h < 0.6 ? min(h, w * 1.25) : h * 0.6
+        let head = cg.cropping(to: CGRect(x: 0, y: 0, width: w, height: cropHeight)) ?? cg
+        return [try Self.jpeg(UIImage(cgImage: head)), try Self.jpeg(image)]
+    }
+
+    func productReference(at path: String) throws -> ImageInput {
+        guard let image = UIImage(contentsOfFile: path) else { throw AiException(.invalidRequest, Msg.photoUnreadable()) }
+        return try Self.jpeg(image)
+    }
+
+    /// The same picture when an 8x8 difference hash differs in at most 6 of 64 bits.
+    func looksAlike(_ a: Data, _ b: Data) -> Bool {
+        guard let x = Self.dHash(a), let y = Self.dHash(b) else { return false }
+        return (x ^ y).nonzeroBitCount <= 6
+    }
+
+    /// Upright, on a neutral light ground where it was transparent, padded only as far as Kling's 1:2.5 to 2.5:1 asks (never to the video's
+    /// shape), between 512 and 1536 px on its long side.
+    static func jpeg(_ image: UIImage) throws -> ImageInput {
+        let ratio = image.size.width / max(image.size.height, 1)
+        var canvas = image.size
+        if ratio < 0.42 { canvas.width = image.size.height * 0.42 } else if ratio > 2.4 { canvas.height = image.size.width / 2.4 }
+        let long = max(canvas.width, canvas.height)
+        let scale = long > maxSide ? maxSide / long : (min(canvas.width, canvas.height) < minSide ? minSide / max(min(canvas.width, canvas.height), 1) : 1)
+        let size = CGSize(width: (canvas.width * scale).rounded(), height: (canvas.height * scale).rounded())
+        let format = UIGraphicsImageRendererFormat(); format.scale = 1; format.opaque = true
+        let drawn = UIGraphicsImageRenderer(size: size, format: format).image { context in
+            UIColor(white: 0.93, alpha: 1).setFill(); context.fill(CGRect(origin: .zero, size: size))
+            let w = image.size.width * scale, h = image.size.height * scale
+            image.draw(in: CGRect(x: (size.width - w) / 2, y: (size.height - h) / 2, width: w, height: h))
+        }
+        guard let data = drawn.jpegData(compressionQuality: 0.9) else { throw AiException(.invalidRequest, Msg.photoUnreadable()) }
+        return ImageInput(mimeType: "image/jpeg", bytes: data)
+    }
+
+    static func dHash(_ data: Data) -> UInt64? {
+        guard let image = UIImage(data: data)?.cgImage else { return nil }
+        var px = [UInt8](repeating: 0, count: 9 * 8)
+        guard let ctx = CGContext(data: &px, width: 9, height: 8, bitsPerComponent: 8, bytesPerRow: 9, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return nil }
+        ctx.interpolationQuality = .medium
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: 9, height: 8))
+        var hash: UInt64 = 0
+        for row in 0..<8 { for col in 0..<8 { hash = hash << 1 | (px[row * 9 + col] > px[row * 9 + col + 1] ? 1 : 0) } }
+        return hash
     }
 }

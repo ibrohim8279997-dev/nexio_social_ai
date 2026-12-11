@@ -17,7 +17,7 @@ struct AVFoundationVideoRenderer: VideoRenderer {
         return values?.volumeAvailableCapacityForImportantUsage ?? Int64.max
     }
 
-    static func bitrate(width: Int, height: Int, fps: Int) -> Int { max(400_000, Int(Double(width * height * fps) * 0.07)) }
+    static func bitrate(width: Int, height: Int, fps: Int, bitsPerPixel: Double = 0.07) -> Int { max(400_000, Int(Double(width * height * fps) * bitsPerPixel)) }
 
     /// A rough size for the export screen: video bitrate plus 128 kbit/s of audio.
     static func estimatedBytes(width: Int, height: Int, fps: Int, seconds: Int, withAudio: Bool) -> Int64 {
@@ -167,11 +167,21 @@ struct AVFoundationVideoRenderer: VideoRenderer {
         if freeBytes() < clipBytes * 2 + (32 << 20) { throw AiException(.invalidRequest, Msg.notEnoughStorage()) }
 
         let composition = AVMutableComposition()
-        guard let videoTrack = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else { throw AiException(.server, Msg.videoExportFailed("video track")) }
-        var clipAudio: AVMutableCompositionTrack?   // created only when a clip has sound: an empty audio track can stop the export
+        // With a cross-dissolve the clips alternate between two tracks (A/B) so they can overlap; without one, one track is enough.
+        let dissolve = spec.clips.count > 1 ? max(spec.transitionSeconds, 0) : 0
+        let lanes = dissolve > 0 ? 2 : 1
+        var videoTracks: [AVMutableCompositionTrack] = []
+        for _ in 0..<lanes {
+            guard let t = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else { throw AiException(.server, Msg.videoExportFailed("video track")) }
+            videoTracks.append(t)
+        }
+        // Created only when a clip has sound: an empty audio track can stop the export.
+        var clipAudio: [AVMutableCompositionTrack?] = Array(repeating: nil, count: lanes)
+        struct Placed { let start: CMTime; let duration: CMTime; let lane: Int; let transform: CGAffineTransform; var end: CMTime { start + duration } }
+        var placed: [Placed] = []
         var cursor = CMTime.zero
-        var instructions: [AVMutableVideoCompositionInstruction] = []
         var anyClipAudio = false
+        var clipFps: Float = 0
         for (i, path) in spec.clips.enumerated() {
             try Task.checkCancellation()
             let asset = AVURLAsset(url: URL(fileURLWithPath: path))
@@ -181,44 +191,109 @@ struct AVFoundationVideoRenderer: VideoRenderer {
             if let planned = spec.clipSeconds, i < planned.count, planned[i] > 0 {
                 duration = CMTimeMinimum(duration, CMTime(seconds: planned[i], preferredTimescale: 600))
             }
-            try videoTrack.insertTimeRange(CMTimeRange(start: .zero, duration: duration), of: source, at: cursor)
-            if let audio = try await asset.loadTracks(withMediaType: .audio).first {
-                if clipAudio == nil { clipAudio = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) }
-                try clipAudio?.insertTimeRange(CMTimeRange(start: .zero, duration: duration), of: audio, at: cursor); anyClipAudio = true
+            if i == 0 { clipFps = (try? await source.load(.nominalFrameRate)) ?? 0 }
+            var start = cursor
+            if dissolve > 0, let previous = placed.last {
+                // The overlap is never longer than a third of either clip.
+                let overlap = min(dissolve, duration.seconds / 3, previous.duration.seconds / 3)
+                if overlap > 0.02 { start = cursor - CMTime(seconds: overlap, preferredTimescale: 600) }
             }
-            let layer = AVMutableVideoCompositionLayerInstruction(assetTrack: videoTrack)
-            layer.setTransform(Self.fillTransform(natural: try await source.load(.naturalSize), preferred: try await source.load(.preferredTransform), target: target), at: cursor)
-            let instruction = AVMutableVideoCompositionInstruction()
-            instruction.timeRange = CMTimeRange(start: cursor, duration: duration); instruction.layerInstructions = [layer]
-            instructions.append(instruction)
-            cursor = cursor + duration
+            let lane = i % lanes
+            try videoTracks[lane].insertTimeRange(CMTimeRange(start: .zero, duration: duration), of: source, at: start)
+            if let audio = try await asset.loadTracks(withMediaType: .audio).first {
+                if clipAudio[lane] == nil { clipAudio[lane] = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) }
+                try clipAudio[lane]?.insertTimeRange(CMTimeRange(start: .zero, duration: duration), of: audio, at: start); anyClipAudio = true
+            }
+            let transform = Self.fillTransform(natural: try await source.load(.naturalSize), preferred: try await source.load(.preferredTransform), target: target)
+            placed.append(Placed(start: start, duration: duration, lane: lane, transform: transform))
+            cursor = start + duration
         }
         let total = cursor
+
+        // Each clip plays on its own, then dissolves into the next over their overlap.
+        var instructions: [AVMutableVideoCompositionInstruction] = []
+        for i in placed.indices {
+            let c = placed[i]
+            let inStart = i > 0 ? CMTimeMaximum(c.start, placed[i - 1].end) : c.start
+            let outEnd = i + 1 < placed.count ? CMTimeMinimum(c.end, placed[i + 1].start) : c.end
+            if outEnd > inStart {
+                let layer = AVMutableVideoCompositionLayerInstruction(assetTrack: videoTracks[c.lane])
+                layer.setTransform(c.transform, at: inStart)
+                let instruction = AVMutableVideoCompositionInstruction()
+                instruction.timeRange = CMTimeRange(start: inStart, end: outEnd); instruction.layerInstructions = [layer]
+                instructions.append(instruction)
+            }
+            if i + 1 < placed.count, c.end > placed[i + 1].start {
+                let next = placed[i + 1]
+                let range = CMTimeRange(start: next.start, end: c.end)
+                let from = AVMutableVideoCompositionLayerInstruction(assetTrack: videoTracks[c.lane])
+                from.setTransform(c.transform, at: range.start)
+                from.setOpacityRamp(fromStartOpacity: 1, toEndOpacity: 0, timeRange: range)
+                let to = AVMutableVideoCompositionLayerInstruction(assetTrack: videoTracks[next.lane])
+                to.setTransform(next.transform, at: range.start)
+                let instruction = AVMutableVideoCompositionInstruction()
+                instruction.timeRange = range; instruction.layerInstructions = [from, to]
+                instructions.append(instruction)
+            }
+        }
         onProgress(20)
 
         // Voiceover and music sit under or over the clips' own sound; the clips' sound is lowered when either is present.
         var params: [AVMutableAudioMixInputParameters] = []
         let hasBed = spec.voiceoverPath != nil || spec.musicPath != nil
-        if anyClipAudio, let clipAudio { let p = AVMutableAudioMixInputParameters(track: clipAudio); p.setVolume(hasBed ? 0.3 : 1, at: .zero); params.append(p) }
+        if anyClipAudio {
+            let level: Float = hasBed ? 0.3 : 1
+            for lane in 0..<lanes {
+                guard let track = clipAudio[lane] else { continue }
+                let p = AVMutableAudioMixInputParameters(track: track); p.setVolume(level, at: .zero)
+                // The sound dissolves with the picture.
+                for i in placed.indices.dropLast() where placed[i].end > placed[i + 1].start {
+                    let range = CMTimeRange(start: placed[i + 1].start, end: placed[i].end)
+                    if placed[i].lane == lane { p.setVolumeRamp(fromStartVolume: level, toEndVolume: 0, timeRange: range) }
+                    if placed[i + 1].lane == lane { p.setVolumeRamp(fromStartVolume: 0, toEndVolume: level, timeRange: range) }
+                }
+                params.append(p)
+            }
+        }
         for (path, volume) in [(spec.voiceoverPath, spec.voiceVolume), (spec.musicPath, spec.musicVolume)] {
             guard let path else { continue }
             let asset = AVURLAsset(url: URL(fileURLWithPath: path))
-            guard let audio = try await asset.loadTracks(withMediaType: .audio).first, let target = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else {
+            guard let audio = try await asset.loadTracks(withMediaType: .audio).first, let track = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else {
                 // The voice is required: a voiceover that has no sound must stop the video, never be skipped silently.
                 if path == spec.voiceoverPath { throw AiException(.server, Msg.videoExportFailed("the voiceover has no sound")) }
                 continue
             }
+            let p = AVMutableAudioMixInputParameters(track: track); p.setVolume(volume, at: .zero)
             if path == spec.voiceoverPath {
-                try await Self.insertVoice(audio, length: try await asset.load(.duration), into: target, video: total)
+                let length = try await asset.load(.duration)
+                try Self.insertVoice(audio, length: length, into: track, video: total)
+                // A voice that reaches the end of the picture fades out in a breath instead of clicking off.
+                let end = CMTimeMinimum(CMTime(seconds: Self.fittedVoiceSeconds(voice: length.seconds, video: total.seconds), preferredTimescale: 600), total)
+                if end.seconds > 0.4 { p.setVolumeRamp(fromStartVolume: volume, toEndVolume: 0, timeRange: CMTimeRange(start: end - CMTime(seconds: 0.15, preferredTimescale: 600), end: end)) }
             } else {
-                let length = min(try await asset.load(.duration), total)
-                try target.insertTimeRange(CMTimeRange(start: .zero, duration: length), of: audio, at: .zero)
+                // Music shorter than the video is looped, so it never stops before the picture does.
+                let length = try await asset.load(.duration)
+                var at = CMTime.zero
+                while at < total, length.seconds > 0.25 {
+                    let piece = CMTimeMinimum(length, total - at)
+                    try track.insertTimeRange(CMTimeRange(start: .zero, duration: piece), of: audio, at: at)
+                    at = at + piece
+                    if spec.musicFadeSeconds <= 0 { break }   // without fades the music plays once, as before
+                }
+                let fade = min(spec.musicFadeSeconds, total.seconds / 4)
+                if fade > 0.05 {
+                    let fadeTime = CMTime(seconds: fade, preferredTimescale: 600)
+                    p.setVolumeRamp(fromStartVolume: 0, toEndVolume: volume, timeRange: CMTimeRange(start: .zero, duration: CMTimeMinimum(fadeTime, CMTime(seconds: 0.5, preferredTimescale: 600))))
+                    p.setVolumeRamp(fromStartVolume: volume, toEndVolume: 0, timeRange: CMTimeRange(start: total - fadeTime, end: total))
+                }
             }
-            let p = AVMutableAudioMixInputParameters(track: target); p.setVolume(volume, at: .zero); params.append(p)
+            params.append(p)
         }
 
         let videoComposition = AVMutableVideoComposition()
-        videoComposition.renderSize = target; videoComposition.frameDuration = CMTime(value: 1, timescale: 30); videoComposition.instructions = instructions
+        // The clips' own frame rate (Kling makes 24 fps): a different rate would repeat or drop frames and the motion would judder.
+        let fps = min(max(spec.frameRate ?? (clipFps >= 12 ? Int(clipFps.rounded()) : 30), 12), 60)
+        videoComposition.renderSize = target; videoComposition.frameDuration = CMTime(value: 1, timescale: CMTimeScale(fps)); videoComposition.instructions = instructions
         let texts = (spec.caption.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? [] : [TextOverlay(text: spec.caption, start: 0, end: total.seconds + 1, position: .bottom)])
             + spec.overlays.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.end > $0.start }
         let tmp = URL(fileURLWithPath: NSTemporaryDirectory())
@@ -242,7 +317,7 @@ struct AVFoundationVideoRenderer: VideoRenderer {
         guard session.status == .completed else { try? FileManager.default.removeItem(at: joined); throw AiException(.server, Msg.videoExportFailed(session.error?.localizedDescription ?? "export")) }
         if !texts.isEmpty {
             // Text is drawn frame by frame with the same drawing code as photo videos, then the sound is put back untouched.
-            try await burnText(into: joined, texts: texts, size: target, to: burned) { onProgress(70 + $0 / 5) }
+            try await burnText(into: joined, texts: texts, size: target, bitsPerPixel: spec.bitsPerPixel ?? 0.07, to: burned) { onProgress(70 + $0 / 5) }
             try await mux(video: burned, audioFrom: joined, to: output)
         }
         let seconds = Int(total.seconds.rounded())
@@ -264,7 +339,7 @@ struct AVFoundationVideoRenderer: VideoRenderer {
     }
 
     /// Re-encodes the picture with the text layers drawn into the frames they belong to. Video only; sound is added back by `mux`.
-    private func burnText(into input: URL, texts: [TextOverlay], size: CGSize, to output: URL, onProgress: @escaping (Int) -> Void) async throws {
+    private func burnText(into input: URL, texts: [TextOverlay], size: CGSize, bitsPerPixel: Double = 0.07, to output: URL, onProgress: @escaping (Int) -> Void) async throws {
         let asset = AVURLAsset(url: input)
         guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw AiException(.server, Msg.videoExportFailed("no video track")) }
         let seconds = try await asset.load(.duration).seconds
@@ -277,7 +352,8 @@ struct AVFoundationVideoRenderer: VideoRenderer {
         let writer = try AVAssetWriter(outputURL: output, fileType: .mp4)
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: width, AVVideoHeightKey: height,
-            AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: Self.bitrate(width: width, height: height, fps: fps), AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel],
+            AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: Self.bitrate(width: width, height: height, fps: fps, bitsPerPixel: bitsPerPixel), AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
+                                              AVVideoExpectedSourceFrameRateKey: fps],
         ])
         input.expectsMediaDataInRealTime = false
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: nil)

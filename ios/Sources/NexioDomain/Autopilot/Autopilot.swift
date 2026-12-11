@@ -8,9 +8,31 @@ public struct Product: Codable, Sendable, Equatable, Identifiable {
     public var details = ""
     /// A photo picked from the Photos library and kept in the Media Library.
     public var photoMediaId: Int64?
+    /// All real photos of the product (2 to 4 for a good video), the first being `photoMediaId`. Optional so older warehouses still load.
+    public var photoMediaIds: [Int64]?
     /// When a video about it was last made, epoch millis; the one advertised longest ago goes next.
     public var lastAdvertisedAt: Int64?
     public init(name: String, details: String = "") { self.name = name; self.details = details }
+
+    /// Every photo of the product, the main one first, each once.
+    public var allPhotoIds: [Int64] {
+        var out: [Int64] = []
+        for id in [photoMediaId].compactMap({ $0 }) + (photoMediaIds ?? []) where !out.contains(id) { out.append(id) }
+        return out
+    }
+
+    /// Adds a photo (up to 4); the first one becomes the main photo.
+    public mutating func addPhoto(_ id: Int64) {
+        var all = allPhotoIds
+        guard !all.contains(id), all.count < 4 else { return }
+        all.append(id)
+        photoMediaId = all.first; photoMediaIds = all
+    }
+
+    public mutating func removePhoto(_ id: Int64) {
+        let all = allPhotoIds.filter { $0 != id }
+        photoMediaId = all.first; photoMediaIds = all
+    }
 }
 
 /// One video of the plan: when it is due, what it is about, and where it stands.
@@ -240,10 +262,15 @@ public final class Autopilot: Sendable {
                 p.objective = [start.idea, product.map { "\($0.name). \($0.details)" }].compactMap { $0 }.joined(separator: "\n")
                 projectId = try await videos.save(p)
                 await change(id) { $0.projectId = projectId }
-                if let photo = product?.photoMediaId, let pid = projectId { try? await settings.set(SettingKeys.videoProductMedia(pid), String(photo)) }
+                if let product, let pid = projectId {
+                    // The product travels by its ID; the photos are taken from the warehouse entry of that ID and checked before Kling.
+                    try? await settings.set(SettingKeys.videoProductId(pid), product.id.uuidString)
+                    if let photo = product.photoMediaId { try? await settings.set(SettingKeys.videoProductMedia(pid), String(photo)) }
+                }
             }
             guard let pid = projectId else { return }
-            try await pipeline.generateVideo(pid)
+            // Nobody watches a preview here, so the clips are made at the final quality at once.
+            try await pipeline.generateVideo(pid, quality: .final)
             guard let project = try await videos.byId(pid), let out = project.outputMediaId, let file = try await media.byId(out) else {
                 throw AiException(.server, localized("The video was not produced.", "Видео не создано.", uz: "Video yaratilmadi."))
             }

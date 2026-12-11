@@ -187,12 +187,28 @@ struct WarehouseView: View {
             if products.isEmpty { Section { Text(t("Add what you sell. Each video the autopilot makes can advertise one of these.", "Добавьте то, что вы продаёте. Каждое видео автопилота может рекламировать один из товаров.", "Sotadigan tovarlaringizni qo'shing. Avtopilot yaratadigan har bir video shulardan birini reklama qilishi mumkin.")).font(.footnote).foregroundStyle(.secondary) } }
             ForEach($products) { $p in
                 Section {
-                    HStack(spacing: 12) {
-                        PhotosPicker(selection: Binding(get: { picked[p.id] }, set: { picked[p.id] = $0; if let item = $0 { Task { await setPhoto(item, for: p.id) } } }), matching: .images) {
-                            ProductPhoto(mediaId: p.photoMediaId)
+                    TextField(t("Name", "Название", "Nomi"), text: $p.name)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 10) {
+                            ForEach(p.allPhotoIds, id: \.self) { mid in
+                                ProductPhoto(mediaId: mid)
+                                    .overlay(alignment: .topTrailing) {
+                                        Button { if let i = products.firstIndex(where: { $0.id == p.id }) { products[i].removePhoto(mid) } } label: {
+                                            Image(systemName: "xmark.circle.fill").foregroundStyle(.white, .black.opacity(0.6))
+                                        }.buttonStyle(.plain).accessibilityLabel(t("Remove photo", "Убрать фото", "Rasmni olib tashlash"))
+                                    }
+                            }
+                            if p.allPhotoIds.count < 4 {
+                                PhotosPicker(selection: Binding(get: { picked[p.id] }, set: { picked[p.id] = $0; if let item = $0 { Task { await setPhoto(item, for: p.id) } } }), matching: .images) {
+                                    ProductPhoto(mediaId: nil)
+                                }
+                            }
                         }
-                        TextField(t("Name", "Название", "Nomi"), text: $p.name)
                     }
+                    Text(t("\(p.allPhotoIds.count) of 4 photos. A video needs 2 to 4 real photos of this product from different angles; they are sent to Kling as the product's reference. ID: \(p.id.uuidString.prefix(8))",
+                           "Фото: \(p.allPhotoIds.count) из 4. Для видео нужно 2–4 реальных фото этого товара с разных сторон: они уходят в Kling как референс товара. ID: \(p.id.uuidString.prefix(8))",
+                           "Rasmlar: \(p.allPhotoIds.count)/4. Video uchun bu tovarning turli tomondan 2–4 ta haqiqiy rasmi kerak: ular Kling'ga tovar referensi sifatida yuboriladi. ID: \(p.id.uuidString.prefix(8))"))
+                        .font(.caption).foregroundStyle(p.allPhotoIds.count < 2 ? Nexio.warning : Color.secondary)
                     Button { searchTarget = SearchTarget(id: p.id, query: p.name) } label: { Label(t("Find photos online", "Найти фото в интернете", "Internetdan rasm qidirish"), systemImage: "magnifyingglass") }
                     TextField(t("What it is, price, what is special", "Что это, цена, чем особенный", "Nima ekani, narxi, nimasi alohida"), text: $p.details, axis: .vertical).lineLimit(2...6)
                     if let last = p.lastAdvertisedAt { Text(t("Last advertised \(Date(timeIntervalSince1970: Double(last) / 1000).formatted(date: .abbreviated, time: .omitted))", "Последняя реклама: \(Date(timeIntervalSince1970: Double(last) / 1000).formatted(date: .abbreviated, time: .omitted))", "Oxirgi reklama: \(Date(timeIntervalSince1970: Double(last) / 1000).formatted(date: .abbreviated, time: .omitted))")).font(.caption).foregroundStyle(.secondary) }
@@ -227,7 +243,7 @@ struct WarehouseView: View {
         guard let jpeg = upright.jpegData(compressionQuality: 0.9),
               let file = try? await app.media.store(bytes: jpeg, kind: .image, mimeType: "image/jpeg", name: "Product-\(Int(Date().timeIntervalSince1970)).jpg", source: .uploaded),
               let i = products.firstIndex(where: { $0.id == id }) else { return }
-        products[i].photoMediaId = file.id
+        products[i].addPhoto(file.id)
     }
 }
 

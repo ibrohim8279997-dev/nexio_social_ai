@@ -372,6 +372,12 @@ public enum SettingKeys {
     public static func videoOverlays(_ projectId: Int64) -> String { "video_\(projectId)_overlays" }
     /// Per project: the photo of the product, a media id. It starts the closing scene.
     public static func videoProductMedia(_ projectId: Int64) -> String { "video_\(projectId)_product_media" }
+    /// Per project: the UUID of the warehouse product the video is about. Its photos are the product's references.
+    public static func videoProductId(_ projectId: Int64) -> String { "video_\(projectId)_product_id" }
+    /// Per project: "draft" or "final", the quality the clips are being made at.
+    public static func videoRenderQuality(_ projectId: Int64) -> String { "video_\(projectId)_render_quality" }
+    /// Kling Element made from a set of photos, by a hash of the photos: the Element is reused while the photos stay the same.
+    public static func klingElement(_ role: String, _ hash: String) -> String { "kling_element_\(role)_\(hash)" }
     /// "<product media id>|<description>": the product's exact look, written from that photo.
     public static func videoProductLook(_ projectId: Int64) -> String { "video_\(projectId)_product_look" }
 }

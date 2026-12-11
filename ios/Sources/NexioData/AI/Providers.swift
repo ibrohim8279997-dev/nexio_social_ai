@@ -260,45 +260,74 @@ struct KlingClient: AiClient {
 
     // MARK: Kling 4.0 (single key)
 
-    private func startV4(_ r: VideoRequest) async throws -> String {
-        // The model is part of the path, so only characters a model name can have are let through.
-        guard !r.model.isEmpty, r.model.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "." || $0 == "-" }) else {
-            throw AiException(.invalidRequest, Msg.providerNoJobId())
+    /// Only characters a model name can have, because the model is part of the path.
+    private static func safeModel(_ m: String) -> Bool { !m.isEmpty && m.allSatisfy { $0.isLetter || $0.isNumber || $0 == "." || $0 == "-" } }
+
+    /// Kling takes a picture as a URL or as plain Base64 ("fill in the relevant information directly"), without a `data:` prefix.
+    static func imageField(_ img: ImageInput) -> String { b64(img.bytes) }
+
+    /// The endpoint model for a clip with references or Elements. Kling 3.0's own endpoints take only frames; its Omni model takes
+    /// `refer_image` and `element`, so the clip goes there. Kling 4.0 takes them on its own Omni endpoint.
+    static func omniModel(for r: VideoRequest) -> String? {
+        if r.model.hasPrefix("kling-4") || r.model.hasSuffix("-omni") { return r.model }
+        if let m = r.options.omniModel?.trimmingCharacters(in: .whitespaces), !m.isEmpty { return m }
+        if r.model.hasPrefix("kling-3") { return "kling-3.0-omni" }
+        return nil
+    }
+
+    /// The JSON body and endpoint path of a clip (Kling 3.0 / 4.0 API with a single key). Kept apart from the network call so it can be
+    /// checked in tests: the person's and the product's photos go only as `refer_image` or `element`, never as `first_frame`.
+    static func v4Body(_ r: VideoRequest) throws -> (path: String, body: JSON) {
+        guard safeModel(r.model) else { throw AiException(.invalidRequest, Msg.providerNoJobId()) }
+        let isV3 = r.model.hasPrefix("kling-3")
+        // Kling 3.0 makes 3 to 15 seconds, Kling 4.0 3 to 30.
+        let longest = isV3 ? 15 : 30
+        var settings: JSON = ["resolution": r.options.resolution ?? "720p", "duration": min(max(r.durationSeconds, 3), longest)]
+        if isV3 {
+            // One shot per clip: Kling 3.0 cuts a prompt into several shots by default.
+            settings["multi_shot"] = r.options.multiShot
+            // Silent by default: the voiceover and music are added on the phone, and a clip's own sound would break at every cut.
+            settings["audio"] = r.options.audio ?? "off"
+        } else if let audio = r.options.audio {
+            settings["audio"] = audio
         }
-        // 720p keeps the price low; Kling 4.0 makes 3 to 30 seconds, Kling 3.0 makes 3 to 15.
-        let longest = r.model.hasPrefix("kling-3.0") ? 15 : 30
-        var settings: JSON = ["resolution": "720p", "duration": min(max(r.durationSeconds, 3), longest)]
-        // Kling 3.0 makes silent video unless asked for its own sound track.
-        if r.model.hasPrefix("kling-3.0") { settings["audio"] = "native" }
-        var body: JSON = [:]
-        let kind: String
         let ratio = r.aspectWidth == r.aspectHeight ? "1:1" : r.aspectWidth > r.aspectHeight ? "16:9" : "9:16"
-        // Only Kling 4.0 takes appearance references. Older models would have to open the clip on the photo, which puts the photo into the
-        // video, so a scene with the presenter is refused there instead; a product-only reference is simply left out.
-        let canRefer = r.model.hasPrefix("kling-4")
-        if !canRefer && r.references.contains(where: { $0.id == "presenter" }) { throw AiException(.invalidRequest, Self.needsKling4) }
-        if !r.references.isEmpty && canRefer {
-            // Omni: the presenter and the product are appearance references (refer_image) in every shot, never a frame of it, so the clip
-            // does not open on the photo. The previous scene's last frame, when there is one, still opens the shot so the cut connects.
-            kind = "omni-video"
-            let roles = r.references.map { "@\($0.id) is \($0.role)" }.joined(separator: "; ")
-            var contents: [JSON] = [["type": "prompt", "text": "\(r.prompt)\n\nReferences for appearance only, not frames: \(roles). Show them moving naturally, never frozen in the pose of their photo."] as JSON]
-            if let img = r.referenceImage { contents.append(["type": "first_frame", "url": "data:\(img.mimeType);base64,\(b64(img.bytes))", "id": "start"]) }
-            for ref in r.references { contents.append(["type": "refer_image", "url": "data:\(ref.image.mimeType);base64,\(b64(ref.image.bytes))", "id": ref.id]) }
+        var body: JSON = [:]
+        let path: String
+        if !r.references.isEmpty || !r.elements.isEmpty {
+            guard let omni = omniModel(for: r), safeModel(omni) else { throw AiException(.invalidRequest, Self.needsKling4) }
+            path = "/omni-video/\(omni)"
+            // A reference the prompt does not name yet is named once at the end, in positive words.
+            let unnamed = r.references.filter { !r.prompt.contains("@\($0.id)") }.map { "@\($0.id) is \($0.role)" }
+            let text = unnamed.isEmpty ? r.prompt : r.prompt + "\n\n" + unnamed.joined(separator: "; ") + "."
+            var contents: [JSON] = [["type": "prompt", "text": text] as JSON]
+            // The first frame is a still generated for this scene or the previous scene's cut, never an uploaded photo.
+            if let img = r.referenceImage { contents.append(["type": "first_frame", "url": imageField(img)] as JSON) }
+            for e in r.elements { contents.append(["type": "element", "element_id": e.elementId, "id": e.id] as JSON) }
+            for ref in r.references { contents.append(["type": "refer_image", "url": imageField(ref.image), "id": ref.id] as JSON) }
             body["contents"] = contents
+            // The shape comes from the first frame when there is one.
             if r.referenceImage == nil { settings["aspect_ratio"] = ratio }
         } else if let img = r.referenceImage {
-            kind = "image-to-video"
-            // The frame is the previous scene's cut, never an uploaded photo. The shape comes from it, so no aspect ratio is sent.
-            body["contents"] = [["type": "prompt", "text": r.prompt] as JSON,
-                                ["type": "first_frame", "url": "data:\(img.mimeType);base64,\(b64(img.bytes))", "id": "start"] as JSON]
+            path = "/image-to-video/\(r.model)"
+            body["contents"] = [["type": "prompt", "text": r.prompt] as JSON, ["type": "first_frame", "url": imageField(img)] as JSON]
+        } else if r.model.hasSuffix("-omni") {
+            path = "/omni-video/\(r.model)"
+            body["contents"] = [["type": "prompt", "text": r.prompt] as JSON]
+            settings["aspect_ratio"] = ratio
         } else {
-            kind = "text-to-video"
+            path = "/text-to-video/\(r.model)"
             body["prompt"] = r.prompt
             settings["aspect_ratio"] = ratio
         }
         body["settings"] = settings
-        let response = try await post("/\(kind)/\(r.model)", body)
+        return (path, body)
+    }
+
+    private func startV4(_ r: VideoRequest) async throws -> String {
+        let (path, body) = try Self.v4Body(r)
+        let response = try await post(path, body)
+        try Self.check(response)
         guard let id = response.obj("data")?.string("id") ?? response.string("id") else { throw AiException(.server, Msg.providerNoJobId()) }
         return Self.bearerJobPrefix + id
     }
@@ -326,7 +355,7 @@ struct KlingClient: AiClient {
         var body: JSON = ["model_name": r.model, "prompt": r.prompt, "duration": r.durationSeconds <= 5 ? "5" : "10"]
         let kind: String
         // The v1 API has no appearance references, and opening the clip on the photo would put the photo into the video.
-        if r.references.contains(where: { $0.id == "presenter" }) { throw AiException(.invalidRequest, Self.needsKling4) }
+        if r.references.contains(where: { $0.id == "presenter" }) || !r.elements.isEmpty { throw AiException(.invalidRequest, Self.needsKling4) }
         if let img = r.referenceImage {
             kind = "image2video"; body["image"] = b64(img.bytes)
         } else {
@@ -367,9 +396,9 @@ struct KlingClient: AiClient {
     }
 
     static var needsKling4: String {
-        localized("The presenter's face needs the Kling 4.0 model. Choose kling-4.0 in the provider settings: older models would have to show the uploaded photo at the start of the video.",
-                  "Для лица ведущего нужна модель Kling 4.0. Выберите kling-4.0 в настройках провайдера: старые модели показали бы загруженное фото в начале видео.",
-                  uz: "Boshlovchi yuzi uchun Kling 4.0 modeli kerak. Provayder sozlamalarida kling-4.0 ni tanlang: eski modellar yuklangan rasmni videoning boshida ko'rsatib qo'yadi.")
+        localized("The presenter's face and the product photos need Kling 3.0 Omni or Kling 4.0 with a single API key. Choose kling-3.0 (or kling-4.0) in the provider settings: older models would have to show the uploaded photo at the start of the video.",
+                  "Для лица ведущего и фото товара нужна модель Kling 3.0 Omni или Kling 4.0 с единым API-ключом. Выберите kling-3.0 (или kling-4.0) в настройках провайдера: старые модели показали бы загруженное фото в начале видео.",
+                  uz: "Boshlovchi yuzi va tovar rasmlari uchun yagona API kalitli Kling 3.0 Omni yoki Kling 4.0 kerak. Provayder sozlamalarida kling-3.0 (yoki kling-4.0) ni tanlang: eski modellar yuklangan rasmni videoning boshida ko'rsatib qo'yadi.")
     }
     static var moderationRefused: String {
         localized("Kling refused this scene (content rules). Rewrite the scene without anything sensitive and try again.",
@@ -397,6 +426,89 @@ struct KlingClient: AiClient {
             let nice = Self.friendly(e.message)
             if nice == e.message { throw e }
             throw AiException(e.error, nice, httpCode: e.httpCode)
+        }
+    }
+}
+
+/// Elements and scene stills, on the Kling API with a single key (the accessKey:secretKey pair is for the legacy API and has neither).
+extension KlingClient: KlingStudioClient {
+    private func bearerOnly() throws {
+        if case .signed = auth { throw AiException(.invalidRequest, Self.needsKling4) }
+    }
+
+    /// A multi-image Element: the frontal photo and 1 to 3 others. Kling: name up to 20 characters, description up to 100.
+    static func elementBody(_ r: ElementRequest) -> JSON {
+        [
+            "element_name": String(r.name.prefix(20)),
+            "element_description": String(r.description.prefix(100)),
+            "reference_type": "image_refer",
+            "element_image_list": [
+                "frontal_image": imageField(r.frontal),
+                "refer_images": r.others.prefix(3).map { ["image_url": imageField($0)] as JSON },
+            ] as JSON,
+            "tag_list": [["tag_id": r.tag] as JSON],
+        ]
+    }
+
+    func createElement(_ request: ElementRequest) async throws -> String {
+        try bearerOnly()
+        guard !request.others.isEmpty else {
+            throw AiException(.invalidRequest, localized("A Kling Element needs at least two photos.", "Для Element в Kling нужно минимум два фото.", uz: "Kling Element uchun kamida ikkita rasm kerak."))
+        }
+        let response = try await post("/v1/general/advanced-custom-elements", Self.elementBody(request))
+        try Self.check(response)
+        guard let id = response.obj("data")?.string("task_id"), id.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }) else {
+            throw AiException(.server, Msg.providerNoJobId())
+        }
+        return id
+    }
+
+    func pollElement(_ taskId: String) async throws -> ElementJobState {
+        try bearerOnly()
+        guard !taskId.isEmpty, taskId.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }) else { return .failed(Msg.providerNoJobId()) }
+        let response = try await http().get("/v1/general/advanced-custom-elements/\(taskId)")
+        try Self.check(response)
+        let data = response.obj("data")
+        switch data?.string("task_status") {
+        case "succeed", "succeeded", "success":
+            guard let element = data?.obj("task_result")?.array("elements").first?.string("element_id"), !element.isEmpty else { return .failed(Msg.providerNoJobId()) }
+            return .finished(elementId: element)
+        case "failed": return .failed(Self.friendly(data?.string("task_status_msg") ?? Msg.providerVideoFailed()))
+        default: return .running
+        }
+    }
+
+    /// Kling Image 3.0: one still of the scene with the Elements in it, never the uploaded photo itself.
+    static func sceneFrameBody(_ r: SceneFrameRequest) throws -> (path: String, body: JSON) {
+        guard safeModel(r.model) else { throw AiException(.invalidRequest, Msg.providerNoJobId()) }
+        let ratio = r.aspectWidth == r.aspectHeight ? "1:1" : r.aspectWidth > r.aspectHeight ? "16:9" : "9:16"
+        var contents: [JSON] = [["type": "prompt", "text": String(r.prompt.prefix(2500))] as JSON]
+        for e in r.elements { contents.append(["type": "element", "element_id": e.elementId, "id": e.id] as JSON) }
+        return ("/image-generation/\(r.model)", ["contents": contents, "settings": ["result_type": "single", "n": 1, "resolution": r.resolution, "aspect_ratio": ratio] as JSON])
+    }
+
+    func startSceneFrame(_ request: SceneFrameRequest) async throws -> String {
+        try bearerOnly()
+        let (path, body) = try Self.sceneFrameBody(request)
+        let response = try await post(path, body)
+        try Self.check(response)
+        guard let id = response.obj("data")?.string("id") ?? response.string("id") else { throw AiException(.server, Msg.providerNoJobId()) }
+        return id
+    }
+
+    func pollSceneFrame(_ jobId: String) async throws -> ImageJobState {
+        try bearerOnly()
+        guard !jobId.isEmpty, jobId.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }) else { return .failed(Msg.providerNoJobId()) }
+        let http = try http()
+        let response = try await http.get("/tasks?task_ids=\(jobId)")
+        guard let task = response.array("data").first ?? response.obj("data") else { return .running }
+        switch task.string("status") {
+        case "succeeded", "succeed", "success":
+            guard let url = task.array("outputs").first(where: { $0.string("type") == "image" || $0.string("type") == nil })?.string("url") else { return .failed(Msg.providerNoImage()) }
+            return .finished(bytes: try await http.getBytes(url), mimeType: "image/png")
+        case "failed", "canceled", "cancelled":
+            return .failed(Self.friendly(task.string("message") ?? task.obj("error")?.string("message") ?? Msg.providerVideoFailed()))
+        default: return .running
         }
     }
 }
