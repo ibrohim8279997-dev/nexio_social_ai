@@ -58,4 +58,17 @@ struct KlingDirectorTests {
         for id in [5, 6, 5, 7, 8, 9] as [Int64] { p.addPhoto(id) }
         #expect(p.allPhotoIds == [5, 6, 7, 8] && p.photoMediaId == 5)
     }
+    @Test func eachShotsHeadlineAndSubtitleLandOnTheTimeline() throws {
+        let list = #"""
+        {"shots":[
+          {"seconds":4,"subject":"a","action":"b","title":"Noise cancelling","highlight":"Noise","subtitle":"Four microphones silence the street."},
+          {"seconds":5,"subject":"c","action":"d","title":"Sony WH-1000XM4C"}]}
+        """#
+        let plan = try #require(try KlingDirector.parse(list, totalSeconds: 9, config: KlingStudioConfig(), productId: nil, productName: nil, productLook: nil))
+        let layers = KlingDirector.overlays(for: plan.scenes, transitionSeconds: 0.35)
+        #expect(layers.count == 3)
+        #expect(layers[0].look == .headline && layers[0].highlight == "Noise" && layers[1].look == .subtitle)
+        // The second shot starts one dissolve before the first one ends.
+        #expect(abs(layers[2].start - (4 - 0.35 + 0.15)) < 0.001)
+    }
 }

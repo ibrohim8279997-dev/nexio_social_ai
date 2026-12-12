@@ -119,7 +119,7 @@ struct AVFoundationVideoRenderer: VideoRenderer {
             fill(images[index + 1], in: size, zoom: 1, alpha: 1 - secondsLeftInSlide / fade)
         }
         drawCaption(caption, in: size)
-        for overlay in overlays { drawText(overlay.text, position: overlay.position, in: size) }
+        for overlay in overlays { drawOverlay(overlay, in: size) }
     }
 
     /// Aspect-fill: the photo covers the frame, cropped at the edges, never stretched.
@@ -130,6 +130,36 @@ struct AVFoundationVideoRenderer: VideoRenderer {
     }
 
     private static func drawCaption(_ text: String, in size: CGSize) { drawText(text, position: .bottom, in: size) }
+
+    /// The accent colour of titles: the warm yellow of the sample ads.
+    private static let accent = UIColor(red: 1.0, green: 0.76, blue: 0.10, alpha: 1)
+
+    /// Headlines and subtitles are drawn like a commercial: heavy letters straight on the picture with a soft shadow, no box, one word in the
+    /// accent colour. A layer without a look keeps the plain boxed caption.
+    private static func drawOverlay(_ o: TextOverlay, in size: CGSize) {
+        guard let look = o.look else { drawText(o.text, position: o.position, in: size); return }
+        let trimmed = o.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let headline = look == .headline
+        let text = headline ? trimmed.uppercased() : trimmed
+        let style = NSMutableParagraphStyle()
+        style.alignment = headline ? .left : .center
+        style.lineBreakMode = .byWordWrapping
+        let shadow = NSShadow()
+        shadow.shadowColor = UIColor.black.withAlphaComponent(0.75)
+        shadow.shadowBlurRadius = size.width * (headline ? 0.012 : 0.008)
+        shadow.shadowOffset = CGSize(width: 0, height: size.width * 0.004)
+        let font = UIFont.systemFont(ofSize: size.width * (headline ? 0.095 : 0.052), weight: headline ? .black : .heavy)
+        let attributed = NSMutableAttributedString(string: text, attributes: [.font: font, .foregroundColor: UIColor.white, .paragraphStyle: style, .shadow: shadow])
+        if let word = o.highlight?.trimmingCharacters(in: .whitespacesAndNewlines), !word.isEmpty {
+            let range = (text as NSString).range(of: word, options: [.caseInsensitive, .diacriticInsensitive])
+            if range.location != NSNotFound { attributed.addAttribute(.foregroundColor, value: accent, range: range) }
+        }
+        let maxWidth = size.width * (headline ? 0.86 : 0.84)
+        let bounds = attributed.boundingRect(with: CGSize(width: maxWidth, height: size.height * 0.4), options: [.usesLineFragmentOrigin], context: nil)
+        let y: CGFloat = headline ? size.height * 0.085 : size.height * 0.80 - bounds.height
+        attributed.draw(with: CGRect(x: (size.width - maxWidth) / 2, y: y, width: maxWidth, height: ceil(bounds.height) + 4), options: [.usesLineFragmentOrigin], context: nil)
+    }
 
     private static func drawText(_ text: String, position: TextOverlay.Position, in size: CGSize) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -294,7 +324,8 @@ struct AVFoundationVideoRenderer: VideoRenderer {
         // The clips' own frame rate (Kling makes 24 fps): a different rate would repeat or drop frames and the motion would judder.
         let fps = min(max(spec.frameRate ?? (clipFps >= 12 ? Int(clipFps.rounded()) : 30), 12), 60)
         videoComposition.renderSize = target; videoComposition.frameDuration = CMTime(value: 1, timescale: CMTimeScale(fps)); videoComposition.instructions = instructions
-        let texts = (spec.caption.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? [] : [TextOverlay(text: spec.caption, start: 0, end: total.seconds + 1, position: .bottom)])
+        let styled = spec.overlays.contains { $0.look != nil }
+        let texts = (spec.caption.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || styled ? [] : [TextOverlay(text: spec.caption, start: 0, end: total.seconds + 1, position: .bottom)])
             + spec.overlays.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.end > $0.start }
         let tmp = URL(fileURLWithPath: NSTemporaryDirectory())
         let joined = tmp.appendingPathComponent("joined-\(UUID().uuidString).mp4")
@@ -387,7 +418,7 @@ struct AVFoundationVideoRenderer: VideoRenderer {
         ctx.translateBy(x: 0, y: CGFloat(height)); ctx.scaleBy(x: 1, y: -1)   // UIKit drawing expects a top-left origin
         UIGraphicsPushContext(ctx)
         defer { UIGraphicsPopContext() }
-        for o in overlays { drawText(o.text, position: o.position, in: CGSize(width: width, height: height)) }
+        for o in overlays { drawOverlay(o, in: CGSize(width: width, height: height)) }
     }
 
     /// Puts the sound of `audioFrom` under the picture of `video`, without re-encoding either.

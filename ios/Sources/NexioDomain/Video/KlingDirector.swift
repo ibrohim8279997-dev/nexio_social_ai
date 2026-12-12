@@ -135,6 +135,10 @@ public struct Shot: Codable, Sendable, Equatable {
     public var continuesPrevious: Bool
     /// The warehouse product (its UUID) the shot shows; nil when it shows none.
     public var productId: String?
+    /// The headline the phone writes over this shot, the word of it to colour, and the spoken line shown as a subtitle.
+    public var title: String?
+    public var highlight: String?
+    public var subtitle: String?
 
     public init(seconds: Int, uses: [String] = [], subject: String, action: String, camera: String = "", lens: String = "", light: String = "", environment: String = "",
                 grade: String = "", mood: String = "", negative: String = "", continuesPrevious: Bool = false, productId: String? = nil) {
@@ -282,9 +286,12 @@ public enum KlingDirector {
         \(cast.isEmpty ? "none: describe people and objects fully in every shot." : cast.joined(separator: "\n"))
 
         Order the shots as: hook, then one shot per selling point of the brief (show the feature, do not just show the product), then a final hero shot. Write the voiceover in \(speak), \(SceneStudio.voiceWords(totalSeconds)), as short punchy sentences, one per shot, in the energetic voice of a tech-ad narrator, naming each feature and its benefit; and a short on-screen caption in \(captionLanguage).
+        Every shot also carries the text the phone writes over it, in \(captionLanguage): "title" is a bold headline of at most 4 words naming the \
+        feature this shot shows (the last shot: the product name or a call to action); "highlight" is the one or two words of the title that matter most \
+        (they are painted in the accent colour, copy them exactly from the title); "subtitle" is the line the narrator says during this shot, at most 8 words.
 
         Answer with JSON only:
-        {"style_bible":"...","shots":[{"seconds":6,"uses":["presenter","product"],"product_id":"...","subject":"@presenter ...","action":"...","camera":"slow dolly push-in","lens":"85mm","light":"...","environment":"...","grade":"...","mood":"...","negative":"...","continues_previous":false}],"voiceover":"...","caption":"..."}
+        {"style_bible":"...","shots":[{"seconds":6,"uses":["presenter","product"],"product_id":"...","subject":"@presenter ...","action":"...","camera":"slow dolly push-in","lens":"85mm","light":"...","environment":"...","grade":"...","mood":"...","negative":"...","continues_previous":false,"title":"NOISE CANCELLING","highlight":"NOISE","subtitle":"Four microphones silence the street."}],"voiceover":"...","caption":"..."}
         """
     }
 
@@ -294,6 +301,10 @@ public enum KlingDirector {
     public static func parse(_ text: String, totalSeconds: Int, config: KlingStudioConfig, productId: String?, productName: String?, productLook: String?) throws -> Plan? {
         guard let root = LenientJson.parse(text) as? [String: Any], let list = root["shots"] as? [Any] else { return nil }
         func str(_ o: [String: Any], _ k: String) -> String { ((o[k] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
+        func setTexts(_ shot: inout Shot, _ o: [String: Any]) {
+            let t = str(o, "title"), h = str(o, "highlight"), sub = str(o, "subtitle")
+            shot.title = t.isEmpty ? nil : t; shot.highlight = h.isEmpty ? nil : h; shot.subtitle = sub.isEmpty ? nil : sub
+        }
         var shots: [Shot] = []
         for item in list.prefix(VideoScene.maxScenes) {
             guard let o = item as? [String: Any] else { continue }
@@ -314,6 +325,7 @@ public enum KlingDirector {
                                       action: action.replacingOccurrences(of: "@\(KlingPrompt.productTag)", with: "the product"), camera: str(o, "camera"), lens: str(o, "lens"),
                                       light: str(o, "light"), environment: str(o, "environment"), grade: str(o, "grade"), mood: str(o, "mood"), negative: str(o, "negative"),
                                       continuesPrevious: (o["continues_previous"] as? Bool) ?? false))
+                    setTexts(&shots[shots.count - 1], o)
                     continue
                 }
                 if !named.isEmpty && named.lowercased() != productId.lowercased() {
@@ -326,6 +338,7 @@ public enum KlingDirector {
             shots.append(Shot(seconds: seconds, uses: uses, subject: subject, action: action, camera: str(o, "camera"), lens: str(o, "lens"), light: str(o, "light"),
                               environment: str(o, "environment"), grade: str(o, "grade"), mood: str(o, "mood"), negative: str(o, "negative"),
                               continuesPrevious: (o["continues_previous"] as? Bool) ?? false, productId: shotProduct))
+            setTexts(&shots[shots.count - 1], o)
         }
         guard !shots.isEmpty else { return nil }
         shots[0].continuesPrevious = false
@@ -337,6 +350,25 @@ public enum KlingDirector {
             return scene
         }
         return Plan(scenes: scenes, voiceover: str(root, "voiceover"), caption: str(root, "caption"), styleBible: str(root, "style_bible"))
+    }
+
+    /// The headline and the subtitle of every shot as text layers on the video's own timeline. Each clip starts a little before the end of the
+    /// one before it (the cross-dissolve), so the start of shot i is the sum of the earlier lengths minus one dissolve per cut.
+    public static func overlays(for scenes: [VideoScene], transitionSeconds: Double) -> [TextOverlay] {
+        var out: [TextOverlay] = []
+        var cursor = 0.0
+        for (i, scene) in scenes.enumerated() {
+            let start = max(cursor - (i > 0 ? transitionSeconds : 0), 0), end = start + Double(scene.seconds)
+            cursor = start + Double(scene.seconds)
+            guard let shot = scene.shot else { continue }
+            if let title = shot.title, !title.isEmpty {
+                out.append(TextOverlay(text: title, start: start + 0.15, end: end - 0.1, position: .top, look: .headline, highlight: shot.highlight))
+            }
+            if let line = shot.subtitle, !line.isEmpty {
+                out.append(TextOverlay(text: line, start: start + 0.3, end: end - 0.1, position: .bottom, look: .subtitle, highlight: shot.highlight))
+            }
+        }
+        return out
     }
 
     /// Shot lengths inside the studio's range that add up to the video's length (as near as the range allows).

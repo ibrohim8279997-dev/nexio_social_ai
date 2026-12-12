@@ -8,7 +8,14 @@ public struct TextOverlay: Codable, Sendable, Equatable, Identifiable {
     public var start: Double
     public var end: Double
     public var position: Position
-    public init(text: String, start: Double, end: Double, position: Position = .bottom) { self.text = text; self.start = start; self.end = end; self.position = position }
+    /// nil: the plain caption look. `headline`: big bold title in the corner of the frame, `subtitle`: the spoken line near the bottom.
+    public enum Look: String, Codable, Sendable { case headline, subtitle }
+    public var look: Look?
+    /// A word or phrase of `text` painted in the accent colour (case ignored).
+    public var highlight: String?
+    public init(text: String, start: Double, end: Double, position: Position = .bottom, look: Look? = nil, highlight: String? = nil) {
+        self.text = text; self.start = start; self.end = end; self.position = position; self.look = look; self.highlight = highlight
+    }
     public func isVisible(at t: Double) -> Bool { t >= start && t < end && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 }
 
@@ -536,6 +543,9 @@ public final class VideoPipeline: Sendable {
             await writeLog(id) { $0.shotList = answer.text; $0.styleBible = nil; $0.entries = [] }
         }
         try await saveScenes(id, scenes)
+        // The headlines and subtitles Claude wrote for the shots become the video's text layers, replacing the ones of an older plan.
+        let titled = KlingDirector.overlays(for: scenes, transitionSeconds: studio.transitionSeconds)
+        if !titled.isEmpty { try await settings.set(SettingKeys.videoOverlays(id), VideoTimeline.encode(titled)) }
         try await update(id) {
             if $0.voiceoverText.trimmingCharacters(in: .whitespaces).isEmpty { $0.voiceoverText = voiceover }
             if $0.captionText.trimmingCharacters(in: .whitespaces).isEmpty { $0.captionText = caption }
