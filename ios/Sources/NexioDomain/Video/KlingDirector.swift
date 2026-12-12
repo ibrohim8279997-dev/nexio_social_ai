@@ -27,8 +27,8 @@ public struct KlingStudioConfig: Codable, Sendable, Equatable {
     public var minProductPhotos = 2
     public var maxProductPhotos = 4
     /// Length of one shot.
-    public var shotMinSeconds = 5
-    public var shotMaxSeconds = 10
+    public var shotMinSeconds = 3
+    public var shotMaxSeconds = 6
     /// After a clip is made, Claude looks at a few of its frames next to the product and face photos.
     public var qcEnabled = true
     public var qcFramesPerShot = 4
@@ -43,8 +43,8 @@ public struct KlingStudioConfig: Codable, Sendable, Equatable {
     /// Music fades in and out over this many seconds; the voice is never cut mid-word.
     public var musicFadeSeconds = 1.5
     /// Pieces of every shot prompt (see the template).
-    public var style = "cinematic premium commercial, shallow depth of field, ultra detailed, realistic materials, 24fps film look, color graded"
-    public var negative = "deformed product, changed shape, wrong logo, warped text, morphing, extra limbs, distorted face, flicker, low quality, watermark"
+    public var style = "glossy premium tech-product commercial, vertical 9:16, hyper-detailed hero shot, dramatic studio lighting, rich saturated colour with one accent, crisp macro detail, smooth dynamic camera move, clean empty space for titles"
+    public var negative = "deformed product, changed shape, wrong logo, warped text, drawn text, captions, subtitles, letters, numbers, morphing, extra limbs, distorted face, flicker, low quality, watermark, cluttered background"
     public var productMotionRule = "The product itself stays still and keeps its exact shape, size, colours, logo and text; only the camera moves around it."
     /// The template of every shot prompt. Placeholders: {subject} {action} {camera} {lens} {light} {environment} {grade} {mood}
     /// {product_rule} {style} {negative}.
@@ -220,10 +220,26 @@ public enum KlingPrompt {
 
 public enum KlingDirector {
     public static let system = """
-    You are the director of premium TV and Instagram commercials, writing the shot list that an AI camera (Kling 3.0) films. You think in \
-    shots like a real commercial director and director of photography: every shot is one continuous camera set-up of 5 to 10 seconds with one \
-    clear action, a deliberate camera move, a named lens, motivated light, a defined set, colour grade and mood. The film has a hook in the \
-    first two seconds, a development, and ends on the product.
+    You are the director of fast, glossy social-media product commercials (Instagram Reels, TikTok, YouTube Shorts) for electronics and \
+    lifestyle products, writing the shot list that an AI camera (Kling 3.0) films. The reference look is the best tech-brand vertical ads: \
+    hyper-detailed hero shots of the product, macro close-ups, glowing cut-away views that show how a feature works, quick hands-on \
+    demonstrations, and a confident final hero shot. Every shot is one continuous camera set-up of 3 to 6 seconds with one clear action \
+    that shows one thing about the product, a deliberate camera move, a named lens, dramatic light, a defined set, colour grade and mood.
+
+    FILM STRUCTURE. Shot 1 is the hook, a striking image or a person using the product in a real place, in the first two seconds. Then one \
+    shot per selling point (four or five of them), each showing that feature visibly: a macro of the detail, a cut-away or x-ray style view \
+    of the technology inside, the product doing its job (water beading, dust being sucked in, light, sound, a screen working), or a hand \
+    using it. The last shot is a calm, beautiful hero shot of the product on a clean background. The pace is quick: the picture changes \
+    every 3 to 6 seconds, never a slow wandering shot.
+
+    LEAVE ROOM FOR TITLES. The phone adds the big headlines, subtitles and the brand logo on top of your footage afterwards. So compose \
+    every shot with the subject in the middle and clean, uncluttered space in the upper third or lower third of the vertical frame, and \
+    never draw any text, numbers, captions, subtitles or logos yourself.
+
+    LOOK. Premium advertising polish: rich saturated colour with one strong accent (deep cobalt blue with orange or gold, teal and amber, \
+    soft peach and cream), gradient studio backdrops or real, well-lit lifestyle interiors, glossy reflections, sharp macro detail, \
+    glowing particles, light streaks and water or dust in the air where the feature needs them. The product may be shown as a flawless \
+    hyper-real render-quality hero. People look natural and are shot in real homes, streets and offices.
 
     ONE LOOK FOR THE WHOLE FILM. First fix a style bible: time of day, location family, palette, colour grade, lens family and lighting style. \
     Every shot repeats it word for word in its own fields, because the camera remembers nothing between shots.
@@ -265,7 +281,7 @@ public enum KlingDirector {
         References available:
         \(cast.isEmpty ? "none: describe people and objects fully in every shot." : cast.joined(separator: "\n"))
 
-        Also write the voiceover in \(speak), \(SceneStudio.voiceWords(totalSeconds)), natural spoken language that fits the shots, and a short on-screen caption in \(captionLanguage).
+        Order the shots as: hook, then one shot per selling point of the brief (show the feature, do not just show the product), then a final hero shot. Write the voiceover in \(speak), \(SceneStudio.voiceWords(totalSeconds)), as short punchy sentences, one per shot, in the energetic voice of a tech-ad narrator, naming each feature and its benefit; and a short on-screen caption in \(captionLanguage).
 
         Answer with JSON only:
         {"style_bible":"...","shots":[{"seconds":6,"uses":["presenter","product"],"product_id":"...","subject":"@presenter ...","action":"...","camera":"slow dolly push-in","lens":"85mm","light":"...","environment":"...","grade":"...","mood":"...","negative":"...","continues_previous":false}],"voiceover":"...","caption":"..."}

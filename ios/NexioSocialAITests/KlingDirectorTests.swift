@@ -39,8 +39,8 @@ struct KlingDirectorTests {
           {"seconds":3,"uses":["presenter"],"subject":"@presenter","action":"smiles","continues_previous":true},
           {"seconds":30,"uses":["product"],"product_id":"p-1","subject":"@product","action":"on stone","camera":"push-in","lens":"macro"}]}
         """#
-        let plan = try #require(try KlingDirector.parse(list, totalSeconds: 15, config: KlingStudioConfig(), productId: "P-1", productName: "Band", productLook: nil))
-        #expect(plan.scenes.map(\.seconds).reduce(0, +) == 15 && plan.scenes.allSatisfy { (5...10).contains($0.seconds) })
+        let plan = try #require(try KlingDirector.parse(list, totalSeconds: 12, config: KlingStudioConfig(), productId: "P-1", productName: "Band", productLook: nil))
+        #expect(plan.scenes.map(\.seconds).reduce(0, +) == 12 && plan.scenes.allSatisfy { (3...6).contains($0.seconds) })
         #expect(plan.scenes[0].shot?.continuesPrevious == false)                                   // the first shot never chains
         #expect(plan.scenes[1].shot?.productId == "P-1" && plan.styleBible == "warm amber")
         // No product chosen: a product shot loses its reference instead of inventing one.

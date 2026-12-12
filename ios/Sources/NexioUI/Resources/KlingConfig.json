@@ -10,8 +10,8 @@
   "openingFrame": "presenter",
   "minProductPhotos": 2,
   "maxProductPhotos": 4,
-  "shotMinSeconds": 5,
-  "shotMaxSeconds": 10,
+  "shotMinSeconds": 3,
+  "shotMaxSeconds": 6,
   "qcEnabled": true,
   "qcFramesPerShot": 4,
   "qcMaxRetries": 2,
@@ -19,8 +19,8 @@
   "outputFrameRate": 0,
   "bitsPerPixel": 0.18,
   "musicFadeSeconds": 1.5,
-  "style": "cinematic premium commercial, shallow depth of field, ultra detailed, realistic materials, 24fps film look, color graded",
-  "negative": "deformed product, changed shape, wrong logo, warped text, morphing, extra limbs, distorted face, flicker, low quality, watermark",
+  "style": "glossy premium tech-product commercial, vertical 9:16, hyper-detailed hero shot, dramatic studio lighting, rich saturated colour with one accent, crisp macro detail, smooth dynamic camera move, clean empty space for titles",
+  "negative": "deformed product, changed shape, wrong logo, warped text, drawn text, captions, subtitles, letters, numbers, morphing, extra limbs, distorted face, flicker, low quality, watermark, cluttered background",
   "productMotionRule": "The product itself stays still and keeps its exact shape, size, colours, logo and text; only the camera moves around it.",
   "allowRawIdeaFallback": false
 }
