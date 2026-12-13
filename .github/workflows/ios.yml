@@ -23,9 +23,9 @@ jobs:
       - name: Pick an iPhone simulator
         id: sim
         run: |
-          NAME=$(xcrun simctl list devices available | grep -E '^\s+iPhone' | head -1 | sed -E 's/^\s+(.*) \([0-9A-F-]{36}\).*/\1/')
-          echo "Using simulator: $NAME"
-          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          ID=$(xcrun simctl list devices available | grep -E 'iPhone' | head -1 | grep -oE '[0-9A-F]{8}-([0-9A-F]{4}-){3}[0-9A-F]{12}')
+          echo "Using simulator id: $ID"
+          echo "id=$ID" >> "$GITHUB_OUTPUT"
 
       - name: Build and test
         working-directory: ios
@@ -34,7 +34,7 @@ jobs:
           xcodebuild test \
             -project NexioSocialAI.xcodeproj \
             -scheme NexioSocialAI \
-            -destination "platform=iOS Simulator,name=${{ steps.sim.outputs.name }}" \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.id }}" \
             -only-testing:NexioSocialAITests \
             -resultBundlePath "$RUNNER_TEMP/result.xcresult" \
             CODE_SIGNING_ALLOWED=NO \
