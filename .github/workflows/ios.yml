@@ -17,8 +17,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Xcode version
-        run: xcodebuild -version
+      - name: Use the newest Xcode on the runner
+        run: |
+          ls -d /Applications/Xcode_*.app
+          NEWEST=$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)
+          sudo xcode-select -s "$NEWEST/Contents/Developer"
+          xcodebuild -version
 
       - name: Pick an iPhone simulator
         id: sim
