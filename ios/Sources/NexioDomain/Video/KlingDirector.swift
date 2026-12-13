@@ -139,6 +139,9 @@ public struct Shot: Codable, Sendable, Equatable {
     public var title: String?
     public var highlight: String?
     public var subtitle: String?
+    /// Up to two short feature tags drawn as labels, and the price label of the last shot.
+    public var labels: [String]?
+    public var price: String?
 
     public init(seconds: Int, uses: [String] = [], subject: String, action: String, camera: String = "", lens: String = "", light: String = "", environment: String = "",
                 grade: String = "", mood: String = "", negative: String = "", continuesPrevious: Bool = false, productId: String? = nil) {
@@ -289,10 +292,13 @@ public enum KlingDirector {
         Order the shots as: hook, then one shot per selling point of the brief (show the feature, do not just show the product), then a final hero shot. Write the voiceover in \(speak), \(SceneStudio.voiceWords(totalSeconds)), as short punchy sentences, one per shot, in the energetic voice of a tech-ad narrator, naming each feature and its benefit; and a short on-screen caption in \(captionLanguage).
         Every shot also carries the text the phone writes over it, in \(captionLanguage): "title" is a bold headline of at most 4 words naming the \
         feature this shot shows (the last shot: the product name or a call to action); "highlight" is the one or two words of the title that matter most \
-        (they are painted in the accent colour, copy them exactly from the title); "subtitle" is the line the narrator says during this shot, at most 8 words.
+        (they are painted in the accent colour, copy them exactly from the title); "subtitle" is the line the narrator says during this shot, at most 8 words.\(style.usesLabels ? """
+
+        This style also uses infographic labels: "labels" holds one or two very short tags (at most 3 words, in \(captionLanguage)) naming a spec shown in that shot, for example "4 MICROPHONES". Leave "labels" out of the hook and the last shot. Put "price" (for example "$235") only on the last shot, and only when the brief names a price.
+        """ : "")
 
         Answer with JSON only:
-        {"style_bible":"...","shots":[{"seconds":6,"uses":["presenter","product"],"product_id":"...","subject":"@presenter ...","action":"...","camera":"slow dolly push-in","lens":"85mm","light":"...","environment":"...","grade":"...","mood":"...","negative":"...","continues_previous":false,"title":"NOISE CANCELLING","highlight":"NOISE","subtitle":"Four microphones silence the street."}],"voiceover":"...","caption":"..."}
+        {"style_bible":"...","shots":[{"seconds":6,"uses":["presenter","product"],"product_id":"...","subject":"@presenter ...","action":"...","camera":"slow dolly push-in","lens":"85mm","light":"...","environment":"...","grade":"...","mood":"...","negative":"...","continues_previous":false,"title":"NOISE CANCELLING","highlight":"NOISE","subtitle":"Four microphones silence the street."\(style.usesLabels ? ",\"labels\":[\"4 MICROPHONES\",\"QN1 CHIP\"],\"price\":\"$235\"" : "")}],"voiceover":"...","caption":"..."}
         """
     }
 
@@ -305,6 +311,9 @@ public enum KlingDirector {
         func setTexts(_ shot: inout Shot, _ o: [String: Any]) {
             let t = str(o, "title"), h = str(o, "highlight"), sub = str(o, "subtitle")
             shot.title = t.isEmpty ? nil : t; shot.highlight = h.isEmpty ? nil : h; shot.subtitle = sub.isEmpty ? nil : sub
+            let tags = ((o["labels"] as? [Any]) ?? []).compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            shot.labels = tags.isEmpty ? nil : Array(tags.prefix(2).map { String($0.prefix(28)) })
+            let p = str(o, "price"); shot.price = p.isEmpty ? nil : String(p.prefix(32))
         }
         var shots: [Shot] = []
         for item in list.prefix(VideoScene.maxScenes) {
@@ -366,6 +375,12 @@ public enum KlingDirector {
             if let title = shot.title, !title.isEmpty {
                 out.append(TextOverlay(text: title, start: start + 0.15, end: end - 0.1, position: .top, look: .headline, highlight: shot.highlight,
                                        textHex: look.text, accentHex: look.accent, uppercase: look.uppercase))
+            }
+            for (n, tag) in (shot.labels ?? []).enumerated() where style.usesLabels {
+                out.append(TextOverlay(text: tag, start: start + 0.5 + Double(n) * 0.25, end: end - 0.1, position: .center, look: .chip, textHex: "#FFFFFF", accentHex: look.chip, slot: n))
+            }
+            if let price = shot.price, !price.isEmpty, style.usesLabels {
+                out.append(TextOverlay(text: price, start: start + 0.6, end: end, position: .center, look: .chip, textHex: "#FFFFFF", accentHex: "#E5262A", slot: 9))
             }
             if let line = shot.subtitle, !line.isEmpty {
                 out.append(TextOverlay(text: line, start: start + 0.3, end: end - 0.1, position: .bottom, look: .subtitle, highlight: shot.highlight,

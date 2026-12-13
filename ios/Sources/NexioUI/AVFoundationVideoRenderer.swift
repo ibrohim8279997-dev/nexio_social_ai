@@ -143,11 +143,30 @@ struct AVFoundationVideoRenderer: VideoRenderer {
 
     /// Headlines and subtitles are drawn like a commercial: heavy letters straight on the picture with a soft shadow, no box, one word in the
     /// accent colour. A layer without a look keeps the plain boxed caption.
-    private static func drawOverlay(_ o: TextOverlay, in size: CGSize) {
+    private static func drawOverlay(_ o: TextOverlay, in size: CGSize, at time: Double? = nil) {
         guard let look = o.look else { drawText(o.text, position: o.position, in: size); return }
         let trimmed = o.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty, let ctx = UIGraphicsGetCurrentContext() else { return }
+        // Text fades in over a quarter of a second while it rises a little, and fades out before it ends.
+        var alpha: CGFloat = 1, lift: CGFloat = 0
+        if let time {
+            let appear = min(max((time - o.start) / 0.25, 0), 1), vanish = min(max((o.end - time) / 0.2, 0), 1)
+            alpha = CGFloat(min(appear, vanish)); lift = CGFloat(1 - appear) * size.height * 0.015
+        }
+        guard alpha > 0.01 else { return }
+        ctx.saveGState(); defer { ctx.restoreGState() }
+        ctx.setAlpha(alpha)
+        if look == .chip { drawChip(o, text: trimmed, in: size, lift: lift); return }
+
         let headline = look == .headline
+        let textColor = color(o.textHex) ?? UIColor.white
+        let dark = (textColor.cgColor.components?.first ?? 1) < 0.3
+        // A soft dark veil behind light letters keeps them readable on a bright picture.
+        if !dark, let veil = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                                        colors: [UIColor.black.withAlphaComponent(0.5).cgColor, UIColor.black.withAlphaComponent(0).cgColor] as CFArray, locations: [0, 1]) {
+            if headline { ctx.drawLinearGradient(veil, start: .zero, end: CGPoint(x: 0, y: size.height * 0.32), options: []) }
+            else { ctx.drawLinearGradient(veil, start: CGPoint(x: 0, y: size.height), end: CGPoint(x: 0, y: size.height * 0.62), options: []) }
+        }
         let text = headline && (o.uppercase ?? true) ? trimmed.uppercased() : trimmed
         let style = NSMutableParagraphStyle()
         style.alignment = headline ? .left : .center
@@ -157,19 +176,38 @@ struct AVFoundationVideoRenderer: VideoRenderer {
         shadow.shadowBlurRadius = size.width * (headline ? 0.012 : 0.008)
         shadow.shadowOffset = CGSize(width: 0, height: size.width * 0.004)
         let font = UIFont.systemFont(ofSize: size.width * (headline ? 0.095 : 0.052), weight: headline ? .black : .heavy)
-        let attributed = NSMutableAttributedString(string: text, attributes: [.font: font, .foregroundColor: color(o.textHex) ?? UIColor.white, .paragraphStyle: style, .shadow: shadow])
-        let dark = (color(o.textHex)?.cgColor.components?.first ?? 1) < 0.3
+        let attributed = NSMutableAttributedString(string: text, attributes: [.font: font, .foregroundColor: textColor, .paragraphStyle: style, .shadow: shadow])
         if dark { attributed.removeAttribute(.shadow, range: NSRange(location: 0, length: attributed.length)) }
         if let word = o.highlight?.trimmingCharacters(in: .whitespacesAndNewlines), !word.isEmpty {
             let range = (text as NSString).range(of: word, options: [.caseInsensitive, .diacriticInsensitive])
-            if range.location != NSNotFound, let accentColor = o.accentHex == nil && o.textHex != nil ? nil : (color(o.accentHex) ?? accent) {
-                attributed.addAttribute(.foregroundColor, value: accentColor, range: range)
-            }
+            // A style without an accent colour (the minimal one) leaves the word as it is.
+            let accentColor: UIColor? = (o.accentHex == nil && o.textHex != nil) ? nil : (color(o.accentHex) ?? accent)
+            if range.location != NSNotFound, let accentColor { attributed.addAttribute(.foregroundColor, value: accentColor, range: range) }
         }
         let maxWidth = size.width * (headline ? 0.86 : 0.84)
         let bounds = attributed.boundingRect(with: CGSize(width: maxWidth, height: size.height * 0.4), options: [.usesLineFragmentOrigin], context: nil)
-        let y: CGFloat = headline ? size.height * 0.085 : size.height * 0.80 - bounds.height
+        let y: CGFloat = (headline ? size.height * 0.085 : size.height * 0.80 - bounds.height) + lift
         attributed.draw(with: CGRect(x: (size.width - maxWidth) / 2, y: y, width: maxWidth, height: ceil(bounds.height) + 4), options: [.usesLineFragmentOrigin], context: nil)
+    }
+
+    /// A rounded label of the infographic look ("4 MICROPHONES"), stacked down the left side; the price label (slot 9) is larger, centred and low.
+    private static func drawChip(_ o: TextOverlay, text: String, in size: CGSize, lift: CGFloat) {
+        let price = o.slot == 9
+        let font = UIFont.systemFont(ofSize: size.width * (price ? 0.06 : 0.034), weight: .heavy)
+        let label = NSAttributedString(string: text.uppercased(), attributes: [.font: font, .foregroundColor: color(o.textHex) ?? UIColor.white, .kern: 0.6])
+        let measured = label.size()
+        let padX = size.width * (price ? 0.05 : 0.03), padY = size.width * (price ? 0.025 : 0.016)
+        let w = ceil(measured.width) + padX * 2, h = ceil(measured.height) + padY * 2
+        let x = price ? (size.width - w) / 2 : size.width * 0.07
+        let y = (price ? size.height * 0.72 : size.height * 0.30 + CGFloat(o.slot ?? 0) * (h + size.width * 0.02)) + lift
+        let box = CGRect(x: x, y: y, width: w, height: h)
+        (color(o.accentHex) ?? UIColor(red: 0.04, green: 0.12, blue: 0.30, alpha: 1)).withAlphaComponent(price ? 1 : 0.88).setFill()
+        UIBezierPath(roundedRect: box, cornerRadius: h / 2).fill()
+        if !price {
+            UIColor.white.withAlphaComponent(0.7).setStroke()
+            let outline = UIBezierPath(roundedRect: box.insetBy(dx: 0.75, dy: 0.75), cornerRadius: h / 2); outline.lineWidth = 1.5; outline.stroke()
+        }
+        label.draw(at: CGPoint(x: x + padX, y: y + padY))
     }
 
     private static func drawText(_ text: String, position: TextOverlay.Position, in size: CGSize) {
@@ -409,7 +447,7 @@ struct AVFoundationVideoRenderer: VideoRenderer {
             while !input.isReadyForMoreMediaData { try await Task.sleep(nanoseconds: 2_000_000) }
             guard let buffer = CMSampleBufferGetImageBuffer(sample) else { continue }
             let time = CMSampleBufferGetPresentationTimeStamp(sample)
-            Self.drawOverlays(on: buffer, texts.filter { $0.isVisible(at: time.seconds) })
+            Self.drawOverlays(on: buffer, texts.filter { $0.isVisible(at: time.seconds) }, at: time.seconds)
             guard adaptor.append(buffer, withPresentationTime: time) else { writer.cancelWriting(); throw AiException(.server, Msg.videoExportFailed(writer.error?.localizedDescription ?? "append")) }
             written += 1
             if written % 15 == 0 { onProgress(min(99, Int(time.seconds / max(seconds, 0.1) * 100))); await Task.yield() }
@@ -419,7 +457,7 @@ struct AVFoundationVideoRenderer: VideoRenderer {
         guard writer.status == .completed else { throw AiException(.server, Msg.videoExportFailed(writer.error?.localizedDescription ?? "finish")) }
     }
 
-    private static func drawOverlays(on buffer: CVPixelBuffer, _ overlays: [TextOverlay]) {
+    private static func drawOverlays(on buffer: CVPixelBuffer, _ overlays: [TextOverlay], at time: Double) {
         guard !overlays.isEmpty else { return }
         CVPixelBufferLockBaseAddress(buffer, [])
         defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
@@ -429,7 +467,7 @@ struct AVFoundationVideoRenderer: VideoRenderer {
         ctx.translateBy(x: 0, y: CGFloat(height)); ctx.scaleBy(x: 1, y: -1)   // UIKit drawing expects a top-left origin
         UIGraphicsPushContext(ctx)
         defer { UIGraphicsPopContext() }
-        for o in overlays { drawOverlay(o, in: CGSize(width: width, height: height)) }
+        for o in overlays { drawOverlay(o, in: CGSize(width: width, height: height), at: time) }
     }
 
     /// Puts the sound of `audioFrom` under the picture of `video`, without re-encoding either.

@@ -83,4 +83,13 @@ struct KlingDirectorTests {
         #expect(minimal.first?.textHex == "#111111" && minimal.first?.accentHex == nil && minimal.first?.uppercase == false)
         #expect(VideoStyle(rawValue: "9") == nil && VideoStyle.default == .bluePower)
     }
+    @Test func specLabelsAndThePriceBecomeChipsOnlyInTheInfographicStyles() throws {
+        let list = #"{"shots":[{"seconds":4,"subject":"a","action":"b","title":"Sound","labels":["4 microphones","QN1 chip","third"],"price":"$235"}]}"#
+        let plan = try #require(try KlingDirector.parse(list, totalSeconds: 4, config: KlingStudioConfig(), productId: nil, productName: nil, productLook: nil))
+        let blue = KlingDirector.overlays(for: plan.scenes, transitionSeconds: 0.35, style: .infoBlue)
+        #expect(blue.filter { $0.look == .chip }.map(\.slot) == [0, 1, 9])
+        #expect(KlingDirector.overlays(for: plan.scenes, transitionSeconds: 0.35, style: .minimal).allSatisfy { $0.look != .chip })
+        let task = KlingDirector.prompt(brief: "b", totalSeconds: 8, aspect: "9:16", presenter: false, product: nil, config: KlingStudioConfig(), speak: "Russian", captionLanguage: "Uzbek", style: .infoBlue)
+        #expect(task.contains("\"labels\""))
+    }
 }

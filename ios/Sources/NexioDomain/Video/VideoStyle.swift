@@ -78,14 +78,17 @@ public enum VideoStyle: String, CaseIterable, Codable, Sendable, Identifiable {
         }
     }
 
+    /// The infographic styles also carry short spec labels and a price label.
+    public var usesLabels: Bool { self == .infoBlue || self == .bluePower }
+
     /// How the titles are drawn: the headline colour, the accent colour of the key word, and whether the headline is in capitals.
-    public var titleLook: (text: String, accent: String?, uppercase: Bool) {
+    public var titleLook: (text: String, accent: String?, uppercase: Bool, chip: String) {
         switch self {
-        case .bluePower: ("#FFFFFF", "#FFC21A", true)
-        case .lifestyle: ("#FFFFFF", "#FFC21A", false)
-        case .handsOn: ("#FFFFFF", "#FFC21A", false)
-        case .infoBlue: ("#FFFFFF", "#FF3B30", true)
-        case .minimal: ("#111111", nil, false)
+        case .bluePower: ("#FFFFFF", "#FFC21A", true, "#0A1F4D")
+        case .lifestyle: ("#FFFFFF", "#FFC21A", false, "#0A1F4D")
+        case .handsOn: ("#FFFFFF", "#FFC21A", false, "#0A1F4D")
+        case .infoBlue: ("#FFFFFF", "#FF3B30", true, "#0A1F4D")
+        case .minimal: ("#111111", nil, false, "#111111")
         }
     }
 }

@@ -9,7 +9,7 @@ public struct TextOverlay: Codable, Sendable, Equatable, Identifiable {
     public var end: Double
     public var position: Position
     /// nil: the plain caption look. `headline`: big bold title in the corner of the frame, `subtitle`: the spoken line near the bottom.
-    public enum Look: String, Codable, Sendable { case headline, subtitle }
+    public enum Look: String, Codable, Sendable { case headline, subtitle, chip }
     public var look: Look?
     /// A word or phrase of `text` painted in the accent colour (case ignored).
     public var highlight: String?
@@ -17,10 +17,12 @@ public struct TextOverlay: Codable, Sendable, Equatable, Identifiable {
     public var textHex: String?
     public var accentHex: String?
     public var uppercase: Bool?
+    /// For a `chip`: its place in the stack down the left side (0, 1), or 9 for the price label.
+    public var slot: Int?
     public init(text: String, start: Double, end: Double, position: Position = .bottom, look: Look? = nil, highlight: String? = nil,
-                textHex: String? = nil, accentHex: String? = nil, uppercase: Bool? = nil) {
+                textHex: String? = nil, accentHex: String? = nil, uppercase: Bool? = nil, slot: Int? = nil) {
         self.text = text; self.start = start; self.end = end; self.position = position; self.look = look; self.highlight = highlight
-        self.textHex = textHex; self.accentHex = accentHex; self.uppercase = uppercase
+        self.textHex = textHex; self.accentHex = accentHex; self.uppercase = uppercase; self.slot = slot
     }
     public func isVisible(at t: Double) -> Bool { t >= start && t < end && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 }
