@@ -71,4 +71,16 @@ struct KlingDirectorTests {
         // The second shot starts one dissolve before the first one ends.
         #expect(abs(layers[2].start - (4 - 0.35 + 0.15)) < 0.001)
     }
+    @Test func theChosenStyleGoesIntoTheTaskAndTheTitleColours() throws {
+        for style in VideoStyle.allCases {
+            let task = KlingDirector.prompt(brief: "b", totalSeconds: 20, aspect: "9:16", presenter: false, product: nil, config: KlingStudioConfig(),
+                                            speak: "Russian", captionLanguage: "Uzbek", style: style)
+            #expect(task.contains(style.direction))
+        }
+        let list = #"{"shots":[{"seconds":4,"subject":"a","action":"b","title":"Soft sound","highlight":"Soft"}]}"#
+        let plan = try #require(try KlingDirector.parse(list, totalSeconds: 4, config: KlingStudioConfig(), productId: nil, productName: nil, productLook: nil))
+        let minimal = KlingDirector.overlays(for: plan.scenes, transitionSeconds: 0.35, style: .minimal)
+        #expect(minimal.first?.textHex == "#111111" && minimal.first?.accentHex == nil && minimal.first?.uppercase == false)
+        #expect(VideoStyle(rawValue: "9") == nil && VideoStyle.default == .bluePower)
+    }
 }

@@ -375,6 +375,8 @@ public enum SettingKeys {
     /// Per project: the UUID of the warehouse product the video is about. Its photos are the product's references.
     public static func videoProductId(_ projectId: Int64) -> String { "video_\(projectId)_product_id" }
     /// Per project: "draft" or "final", the quality the clips are being made at.
+    /// Per project: the raw value of the chosen `VideoStyle`.
+    public static func videoStyle(_ projectId: Int64) -> String { "video_\(projectId)_style" }
     public static func videoRenderQuality(_ projectId: Int64) -> String { "video_\(projectId)_render_quality" }
     /// Kling Element made from a set of photos, by a hash of the photos: the Element is reused while the photos stay the same.
     public static func klingElement(_ role: String, _ hash: String) -> String { "kling_element_\(role)_\(hash)" }

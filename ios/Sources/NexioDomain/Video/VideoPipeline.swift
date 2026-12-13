@@ -13,8 +13,14 @@ public struct TextOverlay: Codable, Sendable, Equatable, Identifiable {
     public var look: Look?
     /// A word or phrase of `text` painted in the accent colour (case ignored).
     public var highlight: String?
-    public init(text: String, start: Double, end: Double, position: Position = .bottom, look: Look? = nil, highlight: String? = nil) {
+    /// Colours as "#RRGGBB" and the letter case of the headline, from the video's style; nil keeps white letters with a yellow accent in capitals.
+    public var textHex: String?
+    public var accentHex: String?
+    public var uppercase: Bool?
+    public init(text: String, start: Double, end: Double, position: Position = .bottom, look: Look? = nil, highlight: String? = nil,
+                textHex: String? = nil, accentHex: String? = nil, uppercase: Bool? = nil) {
         self.text = text; self.start = start; self.end = end; self.position = position; self.look = look; self.highlight = highlight
+        self.textHex = textHex; self.accentHex = accentHex; self.uppercase = uppercase
     }
     public func isVisible(at t: Double) -> Bool { t >= start && t < end && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 }
@@ -528,7 +534,7 @@ public final class VideoPipeline: Sendable {
         let look = product == nil ? nil : await productLook(id)
         let task = KlingDirector.prompt(brief: brief, totalSeconds: p.durationSeconds, aspect: "\(p.aspectWidth):\(p.aspectHeight)", presenter: presenter,
                                         product: product.map { (id: $0.product.id.uuidString, name: $0.product.name, look: look) }, config: studio,
-                                        speak: await voiceLanguage(id), captionLanguage: SceneStudio.textLanguage)
+                                        speak: await voiceLanguage(id), captionLanguage: SceneStudio.textLanguage, style: await videoStyle(id))
         let answer = try await gateway.complete(role: .video, system: KlingDirector.system, messages: [.user(task)], only: await claudeIfAvailable())
         var scenes: [VideoScene] = [], voiceover = "", caption = ""
         if let plan = try KlingDirector.parse(answer.text, totalSeconds: p.durationSeconds, config: studio, productId: product?.product.id.uuidString,
@@ -544,13 +550,23 @@ public final class VideoPipeline: Sendable {
         }
         try await saveScenes(id, scenes)
         // The headlines and subtitles Claude wrote for the shots become the video's text layers, replacing the ones of an older plan.
-        let titled = KlingDirector.overlays(for: scenes, transitionSeconds: studio.transitionSeconds)
+        let titled = KlingDirector.overlays(for: scenes, transitionSeconds: studio.transitionSeconds, style: await videoStyle(id))
         if !titled.isEmpty { try await settings.set(SettingKeys.videoOverlays(id), VideoTimeline.encode(titled)) }
         try await update(id) {
             if $0.voiceoverText.trimmingCharacters(in: .whitespaces).isEmpty { $0.voiceoverText = voiceover }
             if $0.captionText.trimmingCharacters(in: .whitespaces).isEmpty { $0.captionText = caption }
         }
         return scenes
+    }
+
+    /// The style the owner picked for this video before making it.
+    public func videoStyle(_ id: Int64) async -> VideoStyle {
+        let raw = (try? await settings.get(SettingKeys.videoStyle(id))) ?? nil
+        return raw.flatMap(VideoStyle.init(rawValue:)) ?? .default
+    }
+
+    public func setVideoStyle(_ id: Int64, _ style: VideoStyle) async {
+        try? await settings.set(SettingKeys.videoStyle(id), style.rawValue)
     }
 
     /// The quality the clips of this video are being made at.

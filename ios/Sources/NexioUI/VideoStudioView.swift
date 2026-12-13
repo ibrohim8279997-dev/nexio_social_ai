@@ -134,6 +134,7 @@ struct VideoProjectView: View {
     @State private var cloudKind: CloudStudioKind = .realistic3D
     @State private var cloudLink = ""
     @State private var useClaude = false
+    @State private var videoStyle: VideoStyle = .default
     /// The clips of this video are a cheaper preview until the owner asks for the final render.
     @State private var renderQuality: RenderQuality = .final
     @State private var cloudReady = false
@@ -191,6 +192,7 @@ struct VideoProjectView: View {
         .task { await refreshRoutes() }
         .task { await refreshCloud() }
         .task { useClaude = ((try? await app.settings.get(SettingKeys.videoUseClaude(projectId))) ?? nil) == "1" }
+        .task { videoStyle = await app.videoPipeline.videoStyle(projectId) }
         .task { renderQuality = await app.videoPipeline.renderQuality(projectId) }
         .onAppear { Task { hasClonedVoice = !(((try? await app.settings.get(SettingKeys.clonedVoiceId)) ?? "").isEmpty) } }
         .task { for await p in app.video.observe(projectId) { if let p, saveTask == nil { apply(p) } } }
@@ -306,6 +308,9 @@ struct VideoProjectView: View {
         Section {
             PresenterRow()
             ProductPhotoRow(projectId: projectId)
+            VideoStylePicker(selection: Binding(get: { videoStyle }, set: { v in
+                videoStyle = v; Task { await app.videoPipeline.setVideoStyle(projectId, v) }
+            }))
             Toggle(t("Always ask me questions first", "Всегда сначала задавать мне вопросы", "Har doim avval menga savol berilsin"), isOn: Binding(get: { useClaude }, set: { v in
                 useClaude = v; Task { try? await app.settings.set(SettingKeys.videoUseClaude(projectId), v ? "1" : "0") }
             }))
@@ -1101,6 +1106,50 @@ struct RenderLogView: View {
         .task {
             let log = await app.videoPipeline.renderLog(projectId)
             text = log.entries.isEmpty && log.shotList == nil ? "" : log.pretty()
+        }
+    }
+}
+
+
+/// The sample ads to choose the look of the video from, before it is made. The picture of each is a strip of frames of the sample.
+struct VideoStylePicker: View {
+    @Binding var selection: VideoStyle
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(t("Choose the look of the video", "Выберите стиль видео", "Video uslubini tanlang")).font(.subheadline.weight(.semibold))
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 12) {
+                    ForEach(VideoStyle.allCases) { style in card(style) }
+                }.padding(.vertical, 2)
+            }
+            Text(selection.summary).font(.footnote).foregroundStyle(.secondary)
+        }
+    }
+
+    private func card(_ style: VideoStyle) -> some View {
+        let chosen = style == selection
+        return Button { selection = style } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                sample(style)
+                    .frame(width: 230, height: 70)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                HStack(spacing: 4) {
+                    if chosen { Image(systemName: "checkmark.circle.fill").foregroundStyle(Nexio.accent) }
+                    Text(style.title).font(.footnote.weight(.semibold)).foregroundStyle(.primary).lineLimit(2).multilineTextAlignment(.leading)
+                }.frame(width: 230, alignment: .leading)
+            }
+            .padding(8)
+            .background(RoundedRectangle(cornerRadius: 12).strokeBorder(chosen ? Nexio.accent : Color.secondary.opacity(0.25), lineWidth: chosen ? 2 : 1))
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder private func sample(_ style: VideoStyle) -> some View {
+        if let url = Bundle.module.url(forResource: style.sampleImage, withExtension: "jpg"), let image = UIImage(contentsOfFile: url.path) {
+            Image(uiImage: image).resizable().scaledToFill()
+        } else {
+            Color.secondary.opacity(0.2)
         }
     }
 }

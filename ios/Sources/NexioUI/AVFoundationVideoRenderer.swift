@@ -134,6 +134,13 @@ struct AVFoundationVideoRenderer: VideoRenderer {
     /// The accent colour of titles: the warm yellow of the sample ads.
     private static let accent = UIColor(red: 1.0, green: 0.76, blue: 0.10, alpha: 1)
 
+    private static func color(_ hex: String?) -> UIColor? {
+        guard var h = hex?.trimmingCharacters(in: .whitespaces), !h.isEmpty else { return nil }
+        if h.hasPrefix("#") { h.removeFirst() }
+        guard h.count == 6, let v = UInt32(h, radix: 16) else { return nil }
+        return UIColor(red: CGFloat((v >> 16) & 255) / 255, green: CGFloat((v >> 8) & 255) / 255, blue: CGFloat(v & 255) / 255, alpha: 1)
+    }
+
     /// Headlines and subtitles are drawn like a commercial: heavy letters straight on the picture with a soft shadow, no box, one word in the
     /// accent colour. A layer without a look keeps the plain boxed caption.
     private static func drawOverlay(_ o: TextOverlay, in size: CGSize) {
@@ -141,7 +148,7 @@ struct AVFoundationVideoRenderer: VideoRenderer {
         let trimmed = o.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         let headline = look == .headline
-        let text = headline ? trimmed.uppercased() : trimmed
+        let text = headline && (o.uppercase ?? true) ? trimmed.uppercased() : trimmed
         let style = NSMutableParagraphStyle()
         style.alignment = headline ? .left : .center
         style.lineBreakMode = .byWordWrapping
@@ -150,10 +157,14 @@ struct AVFoundationVideoRenderer: VideoRenderer {
         shadow.shadowBlurRadius = size.width * (headline ? 0.012 : 0.008)
         shadow.shadowOffset = CGSize(width: 0, height: size.width * 0.004)
         let font = UIFont.systemFont(ofSize: size.width * (headline ? 0.095 : 0.052), weight: headline ? .black : .heavy)
-        let attributed = NSMutableAttributedString(string: text, attributes: [.font: font, .foregroundColor: UIColor.white, .paragraphStyle: style, .shadow: shadow])
+        let attributed = NSMutableAttributedString(string: text, attributes: [.font: font, .foregroundColor: color(o.textHex) ?? UIColor.white, .paragraphStyle: style, .shadow: shadow])
+        let dark = (color(o.textHex)?.cgColor.components?.first ?? 1) < 0.3
+        if dark { attributed.removeAttribute(.shadow, range: NSRange(location: 0, length: attributed.length)) }
         if let word = o.highlight?.trimmingCharacters(in: .whitespacesAndNewlines), !word.isEmpty {
             let range = (text as NSString).range(of: word, options: [.caseInsensitive, .diacriticInsensitive])
-            if range.location != NSNotFound { attributed.addAttribute(.foregroundColor, value: accent, range: range) }
+            if range.location != NSNotFound, let accentColor = o.accentHex == nil && o.textHex != nil ? nil : (color(o.accentHex) ?? accent) {
+                attributed.addAttribute(.foregroundColor, value: accentColor, range: range)
+            }
         }
         let maxWidth = size.width * (headline ? 0.86 : 0.84)
         let bounds = attributed.boundingRect(with: CGSize(width: maxWidth, height: size.height * 0.4), options: [.usesLineFragmentOrigin], context: nil)

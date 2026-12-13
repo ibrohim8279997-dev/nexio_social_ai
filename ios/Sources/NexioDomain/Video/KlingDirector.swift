@@ -268,7 +268,7 @@ public enum KlingDirector {
 
     /// The task: the brief, the length, who is in it, and the JSON to answer with.
     public static func prompt(brief: String, totalSeconds: Int, aspect: String, presenter: Bool, product: (id: String, name: String, look: String?)?,
-                              config: KlingStudioConfig, speak: String, captionLanguage: String) -> String {
+                              config: KlingStudioConfig, speak: String, captionLanguage: String, style: VideoStyle = .default) -> String {
         let shots = max(1, Int((Double(totalSeconds) / Double(max(config.shotMaxSeconds, 1))).rounded(.up)))
         var cast: [String] = []
         if presenter { cast.append("@presenter: the brand's presenter, appears in the shots where a person is needed.") }
@@ -282,6 +282,7 @@ public enum KlingDirector {
         \(brief)
         </brief>
         Length: \(totalSeconds) seconds in total, format \(aspect). Write \(shots) to \(shots + 1) shots of \(config.shotMinSeconds) to \(config.shotMaxSeconds) seconds each; their seconds must add up to exactly \(totalSeconds).
+        \(style.direction)
         References available:
         \(cast.isEmpty ? "none: describe people and objects fully in every shot." : cast.joined(separator: "\n"))
 
@@ -354,7 +355,8 @@ public enum KlingDirector {
 
     /// The headline and the subtitle of every shot as text layers on the video's own timeline. Each clip starts a little before the end of the
     /// one before it (the cross-dissolve), so the start of shot i is the sum of the earlier lengths minus one dissolve per cut.
-    public static func overlays(for scenes: [VideoScene], transitionSeconds: Double) -> [TextOverlay] {
+    public static func overlays(for scenes: [VideoScene], transitionSeconds: Double, style: VideoStyle = .default) -> [TextOverlay] {
+        let look = style.titleLook
         var out: [TextOverlay] = []
         var cursor = 0.0
         for (i, scene) in scenes.enumerated() {
@@ -362,10 +364,12 @@ public enum KlingDirector {
             cursor = start + Double(scene.seconds)
             guard let shot = scene.shot else { continue }
             if let title = shot.title, !title.isEmpty {
-                out.append(TextOverlay(text: title, start: start + 0.15, end: end - 0.1, position: .top, look: .headline, highlight: shot.highlight))
+                out.append(TextOverlay(text: title, start: start + 0.15, end: end - 0.1, position: .top, look: .headline, highlight: shot.highlight,
+                                       textHex: look.text, accentHex: look.accent, uppercase: look.uppercase))
             }
             if let line = shot.subtitle, !line.isEmpty {
-                out.append(TextOverlay(text: line, start: start + 0.3, end: end - 0.1, position: .bottom, look: .subtitle, highlight: shot.highlight))
+                out.append(TextOverlay(text: line, start: start + 0.3, end: end - 0.1, position: .bottom, look: .subtitle, highlight: shot.highlight,
+                                       textHex: look.text, accentHex: look.accent, uppercase: false))
             }
         }
         return out
