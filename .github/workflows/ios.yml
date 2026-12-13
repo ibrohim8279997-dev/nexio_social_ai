@@ -34,19 +34,24 @@ jobs:
       - name: Build and test
         working-directory: ios
         run: |
-          set -o pipefail
+          set +e
           xcodebuild test \
             -project NexioSocialAI.xcodeproj \
             -scheme NexioSocialAI \
             -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.id }}" \
             -only-testing:NexioSocialAITests \
             -resultBundlePath "$RUNNER_TEMP/result.xcresult" \
-            CODE_SIGNING_ALLOWED=NO \
-            | tail -n 400
+            CODE_SIGNING_ALLOWED=NO > "$RUNNER_TEMP/build.log" 2>&1
+          STATUS=$?
+          echo "xcodebuild exit code: $STATUS"
+          grep -E 'error:|Test Case .* failed|✘|Issue recorded|Expectation failed|\*\* (BUILD|TEST)' "$RUNNER_TEMP/build.log" | sort -u | head -80
+          exit $STATUS
 
       - name: Keep the test report
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: test-report
-          path: ${{ runner.temp }}/result.xcresult
+          path: |
+            ${{ runner.temp }}/result.xcresult
+            ${{ runner.temp }}/build.log
