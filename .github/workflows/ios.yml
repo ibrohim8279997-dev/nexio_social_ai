@@ -20,7 +20,7 @@ jobs:
       - name: Use the newest Xcode on the runner
         run: |
           ls -d /Applications/Xcode_*.app
-          NEWEST=$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)
+          NEWEST=/Applications/Xcode_26.2.app
           sudo xcode-select -s "$NEWEST/Contents/Developer"
           xcodebuild -version
 
